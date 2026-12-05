@@ -351,11 +351,11 @@ test("--write also writes dependabot-auto.yml, and --check fails with its diff w
     assert.equal(readFileSync(path, "utf8"), generateDependabotAuto());
     assert.equal(run("--check", "--root", root).code, 0);
 
-    writeFileSync(path, readFileSync(path, "utf8").replace("[opened, reopened, synchronize]", "[opened, reopened, synchronize, labeled]"));
+    writeFileSync(path, readFileSync(path, "utf8").replace("types: [requested, completed]", "types: [requested, completed, in_progress]"));
     const drifted = run("--check", "--root", root);
     assert.equal(drifted.code, 1);
     assert.match(drifted.error.join("\n"), /^dependabot-config: FAIL \.github\/workflows\/dependabot-auto\.yml drifted from the template/);
-    assert.match(drifted.error.join("\n"), /^\+ {5}types: \[opened, reopened, synchronize\]$/m);
+    assert.match(drifted.error.join("\n"), /^\+ {5}types: \[requested, completed\]$/m);
 
     rmSync(path);
     assert.match(run("--check", "--root", root).error.join("\n"), /dependabot-auto\.yml does not exist; it should be:/);

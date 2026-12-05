@@ -1,8 +1,8 @@
 /**
  * THE SHELL OF `dependabot-auto.yml`: each job step's script, as text (A11-254, under A11-251).
  *
- * They are text because the workflow carries them inline, and inline because a `pull_request_target` or `workflow_run` job that ran a toolchain bin
- * would have to install the base's dependencies with a write token in hand. `dependabot-auto.test.ts` runs every one of them, extracted from the
+ * They are text because the workflow carries them inline, and inline because a `workflow_run` job that ran a toolchain bin would have to install
+ * the base's dependencies with a write token in hand. `dependabot-auto.test.ts` runs every one of them, extracted from the
  * generated file, against a recorded `gh`, so the text a repository runs is the text the tests ran.
  *
  * THE ONLY `${` IN THEM ARE TYPESCRIPT'S, filling in a constant of this file: they are `String.raw` templates, so a bash `${NAME}` would be filled in
@@ -57,6 +57,94 @@ dismiss() {
 const COMMITS_FN = COMMITS_ARE_DEPENDABOTS;
 const REVIEWS_FN = OUR_APPROVALS;
 
+/** The update types `approve` ranks, highest first. Any other type is passed on as it is, and `decide` skips it. */
+const MAJOR = "version-update:semver-major";
+const MINOR = "version-update:semver-minor";
+const PATCH = "version-update:semver-patch";
+/** The ecosystem Dependabot names in a GitHub Actions branch, `dependabot/github_actions/...`. */
+const ACTIONS_ECOSYSTEM = "github_actions";
+
+/**
+ * `update_types` prints one line per entry of the FIRST `updated-dependencies` block (`---` to `...`) in the commit message on stdin: its
+ * `update-type`; `sha` when it has none and its `dependency-version` is a commit SHA (an Actions SHA move); `none` when it has neither.
+ * `highest_update_type <ecosystem>` reads those lines and prints the type `decide` judges: a major first; then any type it does not know, or
+ * `none`, which `decide` skips; then `none` for a SHA move outside GitHub Actions; then a minor, then a patch; and empty for an Actions update of
+ * SHA moves only. fetch-metadata worked a missing type out from the version strings, which for a SHA that starts with a digit reads as a major:
+ * this approves a SHA move, and nothing else that has no type.
+ */
+const UPDATE_TYPE_FNS = String.raw`update_types() {
+  awk '/^---$/ && !seen { inside = 1; seen = 1; next } inside && /^\.\.\.$/ { exit } inside' | awk '
+    function entry() { if (!n) return; if (type != "") print type; else if (length(version) == 40 && version !~ /[^0-9a-f]/) print "sha"; else print "none" }
+    /^- dependency-name:/ { entry(); n++; type = ""; version = "" }
+    /^  update-type:/ { type = $2 }
+    /^  dependency-version:/ { version = $2 }
+    END { entry() }'
+}
+highest_update_type() {
+  awk -v ecosystem="$1" '
+    $0 == "${MAJOR}" { major = 1; next }
+    $0 == "${MINOR}" { minor = 1; next }
+    $0 == "${PATCH}" { patch = 1; next }
+    $0 == "sha" { sha = 1; next }
+    { other = $0 }
+    END {
+      if (major) print "${MAJOR}"
+      else if (other != "") print other
+      else if (sha && ecosystem != "${ACTIONS_ECOSYSTEM}") print "none"
+      else if (minor) print "${MINOR}"
+      else if (patch) print "${PATCH}"
+      else print ""
+    }'
+}`;
+
+/**
+ * The pull request a `ci` run of a Dependabot branch was for, re-read: `pr` is written only when it is still Dependabot's, open, on `main` and
+ * in this repository. A fork's run names no pull request (`workflow_run.pull_requests` is empty for one), so it is never handled.
+ */
+const READ_PULL = String.raw`none() {
+  echo "::notice::dependabot-auto: $1"
+  exit 0
+}
+pr="$PR_FROM_EVENT"
+case "$pr" in ''|*[!0-9]*) none "ci run $RUN_ID names no pull request of this repository";; esac
+pull=$(gh api "repos/$REPOSITORY/pulls/$pr")
+reason=$(jq -r --arg repo "$REPOSITORY" '
+  if .user.login != "${DEPENDABOT_LOGIN}" then "its author is not ${DEPENDABOT_LOGIN}"
+  elif .state != "open" then "it is not open"
+  elif .base.ref != "main" then "its base is not main"
+  elif .head.repo.full_name != $repo then "its head is not in this repository"
+  else "" end' <<<"$pull")
+[ -z "$reason" ] || none "not handling #$pr: $reason"`;
+
+/**
+ * `approve` step 1: the pull request the `ci` run was for, and the update it carries, read from what Dependabot wrote. `dependabot/fetch-metadata`
+ * reads only a `pull_request` event's payload, and this job runs on `workflow_run`, so the step reads the same source that action parses: the
+ * `updated-dependencies` block of the pull request's FIRST commit message. The update type is the highest in the block (a major first, then a
+ * minor, then a patch); an entry with no type leaves the type empty outside GitHub Actions, where only an Actions SHA move has none. The
+ * ecosystem is the second segment of the `dependabot/<ecosystem>/...` head branch. Writes `pr`, `update-type` and `package-ecosystem`, and
+ * nothing when the pull request is not one to approve, so every later step is skipped.
+ */
+export const METADATA_SCRIPT = String.raw`set -euo pipefail
+${READ_PULL}
+${UPDATE_TYPE_FNS}
+[ "$(jq -r .head.sha <<<"$pull")" = "$HEAD_SHA" ] || none "not approving #$pr: its head moved on from the commit ci ran, and the ci run for the new head decides"
+ecosystem=$(jq -r .head.ref <<<"$pull" | sed -nE 's#^dependabot/([^/]+)/.*#\1#p')
+message=$(gh api "repos/$REPOSITORY/pulls/$pr/commits" | jq -r '.[0].commit.message // ""')
+types=$(update_types <<<"$message")
+if [ -z "$types" ]; then
+  echo "::error::dependabot-auto: #$pr is Dependabot's, but its first commit carries no updated-dependencies block to read the update from"
+  exit 1
+fi
+update_type=$(highest_update_type "$ecosystem" <<<"$types")
+echo "pr=$pr" >> "$GITHUB_OUTPUT"
+echo "update-type=$update_type" >> "$GITHUB_OUTPUT"
+echo "package-ecosystem=$ecosystem" >> "$GITHUB_OUTPUT"`;
+
+/** `withdraw` step 1: the pull request a `ci` run started by someone other than Dependabot was for, when it is a Dependabot pull request. Writes `pr`. */
+export const WITHDRAW_READ_SCRIPT = String.raw`set -euo pipefail
+${READ_PULL}
+echo "pr=$pr" >> "$GITHUB_OUTPUT"`;
+
 /** `approve` step 2: is this an update the workflow may approve, and are all its commits Dependabot's. Writes `approve=yes|no` and `kind`. */
 export const DECIDE_SCRIPT = String.raw`set -euo pipefail
 ${COMMITS_FN}
@@ -71,6 +159,7 @@ case "$UPDATE_TYPE" in
   version-update:semver-patch) kind=patch ;;
   version-update:semver-minor) kind=minor ;;
   version-update:semver-major) skip "it is a major update ($ECOSYSTEM): a major is a ticket, never an approval" ;;
+  none) skip "Dependabot's metadata names no update type for a $ECOSYSTEM update, and an entry is not a SHA move" ;;
   '') case "$ECOSYSTEM" in
         github_actions|github-actions) kind=actions ;;
         *) skip "Dependabot's metadata names no update type for a $ECOSYSTEM update" ;;
