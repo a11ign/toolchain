@@ -2,8 +2,7 @@
  * RUNS A GENERATED WORKFLOW JOB THE WAY GITHUB WOULD, FOR THE PARTS THE TESTS CARE ABOUT (A11-254). The job comes from `generateDependabotAuto()`
  * parsed as YAML, so what runs is the text a repository commits. Its `if:` expressions are evaluated, its `${{ }}` are filled in from a context the
  * test gives, each `run:` step is run by bash with `-eo pipefail` as GitHub runs it, and `GITHUB_OUTPUT` is read back between steps. `uses:` steps
- * are not run: `fetch-metadata` answers with the outputs the test gives, and an Octo STS mint answers with the token `TOKEN-<identity>`, so a test
- * can read which identity made which call. `gh` is a fake that records every call and answers from routes; `jq`, `awk`, `sed` and `bash` are real.
+ * are not run: an Octo STS mint answers with the token `TOKEN-<identity>`, so a test can read which identity made which call. `gh` is a fake that records every call and answers from routes; `jq`, `awk`, `sed` and `bash` are real.
  */
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -94,10 +93,10 @@ function setUp(routes: Route[]): Setup {
 const readOutputs = (path: string): Record<string, string> =>
   Object.fromEntries(readFileSync(path, "utf8").split("\n").filter((line) => line.includes("=")).map((line) => [line.slice(0, line.indexOf("=")), line.slice(line.indexOf("=") + 1)]));
 
-type Scenario = { context: Context; metadata?: Record<string, string>; routes: Route[] };
+type Scenario = { context: Context; routes: Route[] };
 
 /** Runs a job of the generated workflow through its steps until one fails. The scratch directory is the caller's to remove (`JobRun.temp`'s parent). */
-export function runJob(name: string, { context, metadata = {}, routes }: Scenario): JobRun {
+export function runJob(name: string, { context, routes }: Scenario): JobRun {
   const job = jobOf(name);
   const result: JobRun = { ran: false, stepsRun: [], minted: [], calls: [], code: 0, stdout: "", stderr: "", outputs: {}, temp: "" };
   const live: Context = { ...context, steps: {} };
@@ -108,7 +107,7 @@ export function runJob(name: string, { context, metadata = {}, routes }: Scenari
   for (const step of job.steps) {
     if (step.if !== undefined && !evaluate(step.if, live)) continue;
     result.stepsRun.push(step.name);
-    const outputs = step.uses === undefined ? runStep(step, { setup, live, result }) : usesStep(step, { live, result, metadata });
+    const outputs = step.uses === undefined ? runStep(step, { setup, live, result }) : usesStep(step, { live, result });
     if (step.id !== undefined) live.steps![step.id] = { outputs };
     if (result.code !== 0) break;
   }
@@ -119,13 +118,12 @@ export function runJob(name: string, { context, metadata = {}, routes }: Scenari
 
 type StepArgs = { live: Context; result: JobRun };
 
-function usesStep(step: Step, { live, result, metadata }: StepArgs & { metadata: Record<string, string> }): Record<string, string> {
+function usesStep(step: Step, { live, result }: StepArgs): Record<string, string> {
   if (step.uses!.startsWith("octo-sts/action@")) {
     const identity = interpolate(step.with!.identity, live);
     result.minted.push(identity);
     return { token: `TOKEN-${identity}` };
   }
-  if (step.uses!.startsWith("dependabot/fetch-metadata@")) return metadata;
   throw new Error(`the harness does not know the action ${step.uses}`);
 }
 

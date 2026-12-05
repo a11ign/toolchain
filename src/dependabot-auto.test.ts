@@ -28,31 +28,55 @@ const REPO = "a11ign/toolchain";
 const HEAD = "a".repeat(40);
 const json = (value: unknown): string => JSON.stringify(value);
 
-// ---- the pull request a case runs on -----------------------------------------------------------------------------------------------------
+// ---- the ci run a case runs on, and the pull request it names ---------------------------------------------------------------------------
 
 type Commit = { author: string | null; committer: string | null; verified: boolean };
 const commit = ({ author, committer, verified }: Commit) => ({ author: author === null ? null : { login: author }, committer: committer === null ? null : { login: committer }, commit: { verification: { verified } } });
 const DEPENDABOTS_COMMIT: Commit = { author: "dependabot[bot]", committer: "web-flow", verified: true };
 const A_PERSONS_COMMIT: Commit = { author: "octocat", committer: "web-flow", verified: true };
 
-type Pull = { actor?: string; author?: string; base?: string; fork?: boolean; action?: string };
-function pullRequest({ actor = "dependabot[bot]", author = "dependabot[bot]", base = "main", fork = false, action = "opened" }: Pull = {}): Context {
+/** The `ci` run a `workflow_run` event names: who started it, what it ran for, and whether this is its request or its completion. */
+type CiRun = { actor?: string; action?: string; event?: string; branch?: string; fork?: boolean; pulls?: number[]; sha?: string; eventName?: string };
+function ciRun({ actor = "dependabot[bot]", action = "completed", event = "pull_request", branch = "dependabot/npm_and_yarn/npm-minor-and-patch-1", fork = false, pulls = [5], sha = HEAD, eventName = "workflow_run" }: CiRun = {}): Context {
   return {
     github: {
-      event_name: "pull_request_target", actor, repository: REPO, token: "TOKEN-github",
-      event: { action, pull_request: { number: 5, user: { login: author }, base: { ref: base }, head: { sha: HEAD, repo: { full_name: fork ? "octocat/toolchain" : REPO } } } },
+      event_name: eventName, actor, repository: REPO, token: "TOKEN-github",
+      event: { action, workflow_run: { id: 900, run_attempt: 1, conclusion: action === "completed" ? "success" : null, event, actor: { login: actor }, head_branch: branch, head_sha: sha, head_repository: { full_name: fork ? "octocat/toolchain" : REPO }, pull_requests: pulls.map((number) => ({ number })) } },
     },
   };
 }
 
+/** An entry with no `update-type` whose `dependency-version` is a commit SHA: how Dependabot writes an Actions SHA move (a11ign/agent-org#2105). */
+const SHA_MOVE = "sha-move";
+/** The update a Dependabot commit message describes: its ecosystem (the branch's second segment) and each entry's `update-type`, `null` for none. */
+type Update = { ecosystem: string; types: (string | null)[] };
+const PATCH: Update = { ecosystem: "npm_and_yarn", types: ["version-update:semver-patch"] };
+const MINOR: Update = { ecosystem: "npm_and_yarn", types: ["version-update:semver-minor"] };
+const MAJOR = "version-update:semver-major";
+
+/** The first commit's message as Dependabot writes it: a `Bumps` line, then the `updated-dependencies` block between `---` and `...`. */
+function dependabotMessage({ types }: Update): string {
+  const entries = types.flatMap((type, index) => [
+    `- dependency-name: dep-${index}`, `  dependency-version: ${type === SHA_MOVE ? "1aa1808e3b9696625a911fe41840311fb987eeba" : "1.2.3"}`, "  dependency-type: direct:production",
+    ...(type === null || type === SHA_MOVE ? [] : [`  update-type: ${type}`]),
+  ]);
+  return ["deps: bump things", "", "Bumps dep-0 from 1.2.2 to 1.2.3.", "", "---", "updated-dependencies:", ...entries, "...", "", "Signed-off-by: dependabot[bot] <support@github.com>"].join("\n");
+}
+
+type Pull = { author?: string; state?: string; base?: string; fork?: boolean; head?: string; ecosystem?: string };
+const pullJson = ({ author = "dependabot[bot]", state = "open", base = "main", fork = false, head = HEAD, ecosystem = "npm_and_yarn" }: Pull = {}) => ({
+  user: { login: author }, state, base: { ref: base }, head: { sha: head, ref: `dependabot/${ecosystem}/dep-0-1.2.3`, repo: { full_name: fork ? "octocat/toolchain" : REPO } },
+});
+
 const PULL = `repos\\/${REPO}\\/pulls\\/5`;
-type Approval = { commits?: Commit[][]; reviews?: unknown[]; head?: string; dispatch?: Route };
-/** The answers `approve` needs: the commits (one list per read, the last repeating), the reviews on the pull request, and what the dispatch says. */
-function approvalRoutes({ commits = [[DEPENDABOTS_COMMIT]], reviews = [], head = HEAD, dispatch = { match: /^workflow run auto-arm\.yml /, stdout: "" } }: Approval = {}): Route[] {
+type Approval = { commits?: Commit[][]; reviews?: unknown[]; pull?: Pull; message?: string; dispatch?: Route };
+/** The answers `approve` needs: the pull request, the commits (one list per read, the last repeating), the first commit's message, the reviews, the dispatch. */
+function approvalRoutes({ commits = [[DEPENDABOTS_COMMIT]], reviews = [], pull = {}, message = dependabotMessage(PATCH), dispatch = { match: /^workflow run auto-arm\.yml /, stdout: "" } }: Approval = {}): Route[] {
   return [
     { match: new RegExp(`^api --paginate ${PULL}\\/commits$`), stdoutSequence: commits.map((list) => json(list.map(commit))) },
+    { match: new RegExp(`^api ${PULL}\\/commits$`), stdout: json([{ ...commit(DEPENDABOTS_COMMIT), commit: { message, verification: { verified: true } } }]) },
     { match: new RegExp(`^api --paginate ${PULL}\\/reviews$`), stdout: json(reviews) },
-    { match: new RegExp(`^api ${PULL}$`), stdout: json({ head: { sha: head } }) },
+    { match: new RegExp(`^api ${PULL}$`), stdout: json(pullJson(pull)) },
     { match: new RegExp(`^api -X POST ${PULL}\\/reviews `), stdout: json({ id: 77 }) },
     { match: new RegExp(`^api -X PUT ${PULL}\\/reviews\\/\\d+\\/dismissals `), stdout: "{}" },
     dispatch,
@@ -63,12 +87,11 @@ const reviewsSubmitted = (calls: Call[]): Call[] => calls.filter(({ line }) => /
 const dispatches = (calls: Call[]): Call[] => calls.filter(({ line }) => line.startsWith("workflow run auto-arm.yml"));
 const dismissals = (calls: Call[]): Call[] => calls.filter(({ line }) => / -X PUT .*\/dismissals /.test(line));
 
-function approve(metadata: Record<string, string>, pull: Pull = {}, routes: Approval = {}): JobRun {
-  return withJob("approve", { context: pullRequest(pull), metadata, routes: approvalRoutes(routes) }, (run) => run);
+/** Runs `approve` for a `ci` run of a pull request that carries `update`. */
+function approve(update: Update, run: CiRun = {}, routes: Approval = {}): JobRun {
+  const scenario = { message: dependabotMessage(update), ...routes, pull: { ecosystem: update.ecosystem, ...routes.pull } };
+  return withJob("approve", { context: ciRun(run), routes: approvalRoutes(scenario) }, (done) => done);
 }
-
-const PATCH = { "update-type": "version-update:semver-patch", "package-ecosystem": "npm_and_yarn" };
-const MINOR = { "update-type": "version-update:semver-minor", "package-ecosystem": "npm_and_yarn" };
 
 function assertApprovedAndQueued(run: JobRun, kind: string): void {
   assert.equal(run.code, 0, run.stderr);
@@ -90,15 +113,22 @@ test("a Dependabot semver-patch is approved with the approving token and handed 
   assertApprovedAndQueued(approve(PATCH), "patch");
 });
 
-test("a Dependabot semver-minor is approved and queued; so is a grouped pull request, which fetch-metadata reports at its highest type", () => {
+test("a Dependabot semver-minor is approved and queued; so is a grouped pull request, at the highest type in its block", () => {
   assertApprovedAndQueued(approve(MINOR), "minor");
-  assertApprovedAndQueued(approve({ ...MINOR, "dependency-group": "npm-minor-and-patch" }), "minor");
+  assertApprovedAndQueued(approve({ ecosystem: "npm_and_yarn", types: ["version-update:semver-patch", "version-update:semver-minor", "version-update:semver-patch"] }), "minor");
 });
 
-test("a GitHub Actions update that moves a SHA (no update type) or a minor is approved and queued", () => {
-  assertApprovedAndQueued(approve({ "update-type": "", "package-ecosystem": "github_actions" }), "actions");
-  assertApprovedAndQueued(approve({ "update-type": "version-update:semver-minor", "package-ecosystem": "github_actions" }), "minor");
-  assertApprovedAndQueued(approve({ "update-type": "version-update:semver-patch", "package-ecosystem": "github_actions" }), "patch");
+test("a GitHub Actions update that moves a SHA (no update type, a SHA version) or a minor is approved and queued", () => {
+  assertApprovedAndQueued(approve({ ecosystem: "github_actions", types: [SHA_MOVE] }), "actions");
+  assertApprovedAndQueued(approve({ ecosystem: "github_actions", types: ["version-update:semver-minor"] }), "minor");
+  assertApprovedAndQueued(approve({ ecosystem: "github_actions", types: ["version-update:semver-patch"] }), "patch");
+  assertApprovedAndQueued(approve({ ecosystem: "github_actions", types: [SHA_MOVE, "version-update:semver-patch"] }), "patch");
+});
+
+test("an Actions entry with no update type whose version is not a SHA is not approved: it could be a major (v4 to v5) that Dependabot left untyped", () => {
+  assertNotApproved(approve({ ecosystem: "github_actions", types: [null] }), /names no update type for a github_actions update, and an entry is not a SHA move/);
+  assertNotApproved(approve({ ecosystem: "github_actions", types: [SHA_MOVE, null] }), /an entry is not a SHA move/);
+  assertNotApproved(approve({ ecosystem: "npm_and_yarn", types: [SHA_MOVE] }), /names no update type for a npm_and_yarn update/);
 });
 
 // ---- a major is never approved ---------------------------------------------------------------------------------------------------------
@@ -111,31 +141,65 @@ function assertNotApproved(run: JobRun, why: RegExp): void {
   assert.match(run.stdout, why, "the skip says why");
 }
 
-test("a major is not approved, npm or Actions, and says why; the same pull request as a minor is (positive control)", () => {
-  assertNotApproved(approve({ "update-type": "version-update:semver-major", "package-ecosystem": "npm_and_yarn" }), /::notice::dependabot-auto: not approving #5: it is a major update \(npm_and_yarn\)/);
-  assertNotApproved(approve({ "update-type": "version-update:semver-major", "package-ecosystem": "github_actions" }), /it is a major update \(github_actions\)/);
+test("a major is not approved, npm or Actions, alone or in a group, and says why; the same pull request as a minor is (positive control)", () => {
+  assertNotApproved(approve({ ecosystem: "npm_and_yarn", types: [MAJOR] }), /::notice::dependabot-auto: not approving #5: it is a major update \(npm_and_yarn\)/);
+  assertNotApproved(approve({ ecosystem: "github_actions", types: [MAJOR] }), /it is a major update \(github_actions\)/);
+  assertNotApproved(approve({ ecosystem: "npm_and_yarn", types: ["version-update:semver-patch", MAJOR, "version-update:semver-minor"] }), /it is a major update/);
+  assertNotApproved(approve({ ecosystem: "github_actions", types: [SHA_MOVE, MAJOR] }), /it is a major update \(github_actions\)/);
   assertApprovedAndQueued(approve(MINOR), "minor");
 });
 
-test("an update with no type outside Actions, or a type that is neither patch nor minor, is not approved", () => {
-  assertNotApproved(approve({ "update-type": "", "package-ecosystem": "npm_and_yarn" }), /names no update type for a npm_and_yarn update/);
-  assertNotApproved(approve({ "update-type": "version-update:semver-prerelease", "package-ecosystem": "npm_and_yarn" }), /neither a patch nor a minor/);
-  assertNotApproved(approve({ "update-type": "", "package-ecosystem": "npm\nyarn" }), /names no update type for a unknown update/);
+test("an update with an entry of no type outside Actions, a type that is neither patch nor minor, or no metadata block, is not approved", () => {
+  assertNotApproved(approve({ ecosystem: "npm_and_yarn", types: [null] }), /names no update type for a npm_and_yarn update/);
+  assertNotApproved(approve({ ecosystem: "npm_and_yarn", types: ["version-update:semver-patch", null] }), /names no update type for a npm_and_yarn update/);
+  assertNotApproved(approve({ ecosystem: "npm_and_yarn", types: ["version-update:semver-prerelease"] }), /neither a patch nor a minor/);
+  assertNotApproved(approve({ ecosystem: "npm;yarn", types: [null] }), /names no update type for a unknown update/);
+});
+
+test("only the first updated-dependencies block is read: a later `---` block cannot turn a major into a patch", () => {
+  const trailing = `${dependabotMessage({ ecosystem: "npm_and_yarn", types: [MAJOR] })}\n---\n  update-type: version-update:semver-patch\n...\n`;
+  assertNotApproved(approve(PATCH, {}, { message: trailing }), /it is a major update/);
+});
+
+test("a Dependabot pull request whose first commit carries no metadata block fails the job, red on the Actions page, and approves nothing", () => {
+  const run = approve(PATCH, {}, { message: "deps: bump things\n\nNo block here." });
+  assert.equal(run.code, 1);
+  assert.match(run.stdout, /::error::dependabot-auto: #5 is Dependabot's, but its first commit carries no updated-dependencies block/);
+  assert.deepEqual(reviewsSubmitted(run.calls), []);
+  assert.deepEqual(run.minted, []);
 });
 
 // ---- a pull request that is not Dependabot's is not approved -----------------------------------------------------------------------------
 
-test("another author, another actor, a fork, another base and another event never start the job", () => {
-  const refused: Pull[] = [{ author: "octocat" }, { actor: "octocat" }, { fork: true }, { base: "release" }, { actor: "dependabot[bot]", author: "octocat" }];
-  for (const pull of refused) {
-    const run = approve(PATCH, pull);
-    assert.equal(run.ran, false, JSON.stringify(pull));
-    assert.deepEqual(run.calls, []);
+test("a ci run started by someone else, of a fork, of another branch or event, or only requested, never starts the job", () => {
+  const refused: CiRun[] = [
+    { actor: "octocat" }, { fork: true }, { branch: "feature/x" }, { event: "merge_group" }, { event: "push" }, { action: "requested" }, { eventName: "pull_request_target" },
+  ];
+  for (const run of refused) {
+    const done = approve(PATCH, run);
+    assert.equal(done.ran, false, JSON.stringify(run));
+    assert.deepEqual(done.calls, []);
   }
-  const otherEvent = pullRequest();
-  (otherEvent.github as { event_name: string }).event_name = "workflow_run";
-  assert.equal(withJob("approve", { context: otherEvent, metadata: PATCH, routes: approvalRoutes() }, (run) => run.ran), false);
-  assert.equal(approve(PATCH).ran, true, "positive control: the same pull request from Dependabot starts it");
+  assert.equal(approve(PATCH).ran, true, "positive control: Dependabot's completed ci run starts it");
+});
+
+test("a ci run that names no pull request (a fork's) ends with a notice and approves nothing: no token is minted, no review submitted", () => {
+  const run = approve(PATCH, { pulls: [] });
+  assert.equal(run.ran, true);
+  assertNotApproved(run, /::notice::dependabot-auto: ci run 900 names no pull request of this repository/);
+  assert.deepEqual(run.minted, []);
+  assert.deepEqual(run.calls, [], "it does not even read a pull request");
+});
+
+test("the pull request the ci run names is re-read: another author, a closed one, another base or a fork's head is not approved", () => {
+  const refused: [Pull, RegExp][] = [
+    [{ author: "octocat" }, /its author is not dependabot\[bot\]/], [{ state: "closed" }, /it is not open/], [{ base: "release" }, /its base is not main/], [{ fork: true }, /its head is not in this repository/],
+  ];
+  for (const [pull, why] of refused) {
+    const run = approve(PATCH, {}, { pull });
+    assertNotApproved(run, why);
+    assert.deepEqual(run.minted, [], JSON.stringify(pull));
+  }
 });
 
 test("a pull request Dependabot opened is not approved when any commit on it is not Dependabot's: another author, an unverified commit, another committer, no commit", () => {
@@ -162,10 +226,10 @@ test("a commit that arrives while the approval is being made takes the approval 
   assert.deepEqual(run.minted, ["dependabot-approve"]);
 });
 
-test("a head that moved on from the commit the run read is left to the run for the new head", () => {
-  const run = approve(PATCH, {}, { head: "b".repeat(40) });
-  assert.deepEqual(reviewsSubmitted(run.calls), []);
-  assert.match(run.stdout, /its head moved on/);
+test("a head that moved on from the commit ci ran is left to the ci run for the new head", () => {
+  const run = approve(PATCH, {}, { pull: { head: "b".repeat(40) } });
+  assertNotApproved(run, /its head moved on/);
+  assert.deepEqual(run.minted, []);
 });
 
 test("a pull request this workflow already approved at this commit is not approved twice, but is still handed to auto-arm", () => {
@@ -198,11 +262,13 @@ const REVIEWS_ON_THE_PULL_REQUEST = [
   { ...OURS, id: 5, state: "CHANGES_REQUESTED" },
 ];
 
-const withdraw = (pull: Pull, commits: Commit[]): JobRun =>
-  withJob("withdraw", { context: pullRequest(pull), routes: approvalRoutes({ commits: [commits], reviews: REVIEWS_ON_THE_PULL_REQUEST }) }, (run) => run);
+/** A person's push to a Dependabot branch: the `ci` run it starts is requested by them. */
+const A_PERSONS_PUSH: CiRun = { actor: "octocat", action: "requested" };
+const withdraw = (run: CiRun, commits: Commit[], pull: Pull = {}): JobRun =>
+  withJob("withdraw", { context: ciRun(run), routes: approvalRoutes({ commits: [commits], reviews: REVIEWS_ON_THE_PULL_REQUEST, pull }) }, (done) => done);
 
-test("a push by someone else to a Dependabot branch dismisses this workflow's approvals, and only those", () => {
-  const run = withdraw({ actor: "octocat", action: "synchronize" }, [DEPENDABOTS_COMMIT, A_PERSONS_COMMIT]);
+test("a push by someone else to a Dependabot branch dismisses this workflow's approvals, and only those, as soon as its ci run is requested", () => {
+  const run = withdraw(A_PERSONS_PUSH, [DEPENDABOTS_COMMIT, A_PERSONS_COMMIT]);
   assert.equal(run.code, 0, run.stderr);
   assert.deepEqual(run.minted, ["dependabot-guard"], "withdrawing needs no approving identity");
   assert.deepEqual(dismissals(run.calls).map(({ line }) => /reviews\/(\d+)\/dismissals/.exec(line)?.[1]), ["1"], "only the review by octo-sts[bot] that carries the marker and still approves");
@@ -210,12 +276,21 @@ test("a push by someone else to a Dependabot branch dismisses this workflow's ap
   assert.deepEqual(reviewsSubmitted(run.calls), [], "withdrawing never submits a review");
 });
 
-test("withdraw leaves the approval when every commit is Dependabot's, and does not start for Dependabot's own push, another author's pull request or another action", () => {
-  assert.deepEqual(dismissals(withdraw({ actor: "octocat", action: "synchronize" }, [DEPENDABOTS_COMMIT]).calls), []);
-  for (const pull of [{ actor: "dependabot[bot]", action: "synchronize" }, { actor: "octocat", action: "opened" }, { actor: "octocat", action: "synchronize", author: "octocat" }, { actor: "octocat", action: "synchronize", fork: true }]) {
-    assert.equal(withdraw(pull, [A_PERSONS_COMMIT]).ran, false, JSON.stringify(pull));
+test("withdraw leaves the approval when every commit is Dependabot's, and does not start for Dependabot's own run, a completed run, a fork or another branch", () => {
+  assert.deepEqual(dismissals(withdraw(A_PERSONS_PUSH, [DEPENDABOTS_COMMIT]).calls), []);
+  for (const run of [{ actor: "dependabot[bot]", action: "requested" }, { actor: "octocat", action: "completed" }, { ...A_PERSONS_PUSH, fork: true }, { ...A_PERSONS_PUSH, branch: "feature/x" }]) {
+    assert.equal(withdraw(run, [A_PERSONS_COMMIT]).ran, false, JSON.stringify(run));
   }
-  assert.equal(withdraw({ actor: "octocat", action: "synchronize" }, [A_PERSONS_COMMIT]).ran, true, "positive control");
+  assert.equal(withdraw(A_PERSONS_PUSH, [A_PERSONS_COMMIT]).ran, true, "positive control");
+});
+
+test("withdraw mints nothing and dismisses nothing for a pull request that is not Dependabot's, or a run that names none", () => {
+  for (const [run, pull] of [[A_PERSONS_PUSH, { author: "octocat" }], [{ ...A_PERSONS_PUSH, pulls: [] }, {}]] as [CiRun, Pull][]) {
+    const done = withdraw(run, [A_PERSONS_COMMIT], pull);
+    assert.equal(done.code, 0, done.stderr);
+    assert.deepEqual(done.minted, [], JSON.stringify(run));
+    assert.deepEqual(dismissals(done.calls), []);
+  }
 });
 
 // ---- red -----------------------------------------------------------------------------------------------------------------------------
@@ -239,7 +314,7 @@ function failedRun({ event = "pull_request", branch = "dependabot/npm_and_yarn/n
   return {
     github: {
       event_name: "workflow_run", repository: REPO, token: "TOKEN-github",
-      event: { workflow_run: { id: RUN_ID, run_attempt: attempt, conclusion, event, head_branch: branch, head_sha: sha, html_url: `https://github.com/${REPO}/actions/runs/${RUN_ID}`, head_repository: { full_name: REPO }, pull_requests: pulls.map((number) => ({ number })) } },
+      event: { action: "completed", workflow_run: { id: RUN_ID, run_attempt: attempt, conclusion, event, head_branch: branch, head_sha: sha, html_url: `https://github.com/${REPO}/actions/runs/${RUN_ID}`, head_repository: { full_name: REPO }, pull_requests: pulls.map((number) => ({ number })) } },
     },
   };
 }
@@ -391,30 +466,24 @@ type Workflow = { on: Record<string, unknown>; permissions: unknown; concurrency
 const workflow = parse(generateDependabotAuto()) as Workflow;
 const allSteps = Object.entries(workflow.jobs).flatMap(([job, { steps }]) => steps.map((step) => ({ job, ...step })));
 
-test("the workflow runs `main`'s copy on pull_request_target and workflow_run, never on pull_request, and holds no token by default", () => {
-  assert.deepEqual(Object.keys(workflow.on).sort(), ["pull_request_target", "workflow_run"]);
+test("the workflow runs `main`'s copy on workflow_run of ci only, never on pull_request_target or pull_request, and holds no token by default", () => {
+  assert.deepEqual(Object.keys(workflow.on), ["workflow_run"], "GitHub refuses to start pull_request_target on a public repository by default (A11-534)");
+  assert.deepEqual(workflow.on.workflow_run, { workflows: ["ci"], types: ["requested", "completed"] });
+  assert.doesNotMatch(generateDependabotAuto().split("\n").filter((line) => !line.trim().startsWith("#")).join("\n"), /pull_request_target/, "no job condition names it either");
   assert.deepEqual(workflow.permissions, {});
   assert.deepEqual(Object.keys(workflow.jobs), ["approve", "withdraw", "red"]);
 });
 
-/** A `${{ … }}` expression of the workflow evaluated over a `github` context; the two the concurrency block uses are plain JavaScript. */
-function evaluate(template: string, github: unknown): unknown {
-  const expression = /^\$\{\{ (.*) \}\}$/.exec(template)?.[1] ?? assert.fail(`not an expression: ${template}`);
-  return new Function("github", `return ${expression.replace(/\./g, "?.")};`)(github);
-}
-const groupOf = (github: unknown): string => workflow.concurrency.group.replace(/\$\{\{ (.*?) \}\}/g, (_, expression: string) => String(evaluate(`\${{ ${expression} }}`, github)));
-const prEvent = (number: number) => ({ event_name: "pull_request_target", event: { pull_request: { number } } });
-const ciCompleted = (id: number) => ({ event_name: "workflow_run", event: { workflow_run: { id } } });
+/** The concurrency group of a `ci` run's event: its `${{ … }}` parts are plain property chains. */
+const groupOf = (github: unknown): string => workflow.concurrency.group.replace(/\$\{\{ (.*?) \}\}/g, (_, expression: string) =>
+  String(new Function("github", `return ${expression.replace(/\./g, "?.")};`)(github)));
+const ciEvent = (id: number, action: string) => ({ event_name: "workflow_run", event: { action, workflow_run: { id } } });
 
-test("pull-request events of one pull request share a group that a newer event cancels; another pull request and every ci completion do not", () => {
-  const cancels = (github: unknown): unknown => evaluate(workflow.concurrency["cancel-in-progress"], github);
-  assert.equal(groupOf(prEvent(5)), groupOf(prEvent(5)));
-  assert.notEqual(groupOf(prEvent(5)), groupOf(prEvent(6)), "another pull request is its own group");
-  assert.equal(cancels(prEvent(5)), true, "a newer pull-request event cancels the older run");
-  assert.equal(cancels(ciCompleted(900)), false, "a ci completion never cancels, and nothing cancels it: its group is its run id");
-  assert.notEqual(groupOf(ciCompleted(900)), groupOf(ciCompleted(901)));
-  assert.notEqual(groupOf(ciCompleted(5)), groupOf(prEvent(5)), "a ci run whose id equals a pull request number is not that pull request's group");
-  assert.equal(groupOf(prEvent(5)), "dependabot-auto-pull_request_target-5");
+test("each ci run's request and its completion are their own group, and nothing is ever cancelled", () => {
+  assert.equal(String(workflow.concurrency["cancel-in-progress"]), "false");
+  assert.equal(groupOf(ciEvent(900, "completed")), "dependabot-auto-900-completed");
+  assert.notEqual(groupOf(ciEvent(900, "completed")), groupOf(ciEvent(901, "completed")), "another ci run is its own group");
+  assert.notEqual(groupOf(ciEvent(900, "requested")), groupOf(ciEvent(900, "completed")), "a run's request does not wait behind, or queue ahead of, its completion");
 });
 
 test("no job checks anything out, so no byte of a pull request is on the runner with a write token in hand", () => {
@@ -441,9 +510,11 @@ test("only the approve job's approval step holds the approving token, and nothin
   assert.deepEqual(mints, ["approve:dependabot-approve", "approve:dependabot-guard", "withdraw:dependabot-guard", "red:dependabot-guard"]);
 });
 
-test("the workflow names the Dependabot actor only by its login and never an id of its own", () => {
+test("the workflow names the Dependabot actor only by its login and never an id of its own: approve for its ci runs, withdraw for anyone else's", () => {
   assert.match(jobOf("approve").if ?? "", /github\.actor == 'dependabot\[bot\]'/);
-  assert.match(jobOf("approve").if ?? "", /github\.event\.pull_request\.user\.login == 'dependabot\[bot\]'/);
+  assert.match(jobOf("approve").if ?? "", /github\.event\.workflow_run\.actor\.login == 'dependabot\[bot\]'/);
+  assert.match(jobOf("withdraw").if ?? "", /github\.event\.workflow_run\.actor\.login != 'dependabot\[bot\]' && github\.actor != 'dependabot\[bot\]'/);
+  assert.doesNotMatch(generateDependabotAuto(), /49699333/);
 });
 
 // ---- the policies, and no other approver ----------------------------------------------------------------------------------------------
@@ -473,13 +544,15 @@ test("the approving policy is refused, naming the field, unless it pins dependab
     [edit(APPROVE_POLICY_FILE, / {2}actor: .*\n/, ""), /claim_pattern\.actor is missing/],
     [edit(APPROVE_POLICY_FILE, / {2}pull_requests: write\n/, "  pull_requests: write\n  contents: write\n"), /permissions are .*contents.*expected exactly {"pull_requests":"write"}/],
     [edit(APPROVE_POLICY_FILE, / {2}pull_requests: write\n/, "  pull_requests: read\n"), /permissions are/],
-    [edit(APPROVE_POLICY_FILE, "refs/heads/main", "refs/heads/dependabot-auto"), /job_workflow_ref is .*expected "a11ign\/lab\/\\\\.github\/workflows\/dependabot-auto\\\\.yml@refs\/heads\/main"/],
+    [edit(APPROVE_POLICY_FILE, ".yml@refs/heads/main", ".yml@refs/heads/dependabot-auto"), /job_workflow_ref is .*expected "a11ign\/lab\/\\\\.github\/workflows\/dependabot-auto\\\\.yml@refs\/heads\/main"/],
     [edit(APPROVE_POLICY_FILE, "dependabot-auto", "auto-arm"), /job_workflow_ref/],
     [edit(APPROVE_POLICY_FILE, "a11ign/lab/", "a11ign/other/"), /job_workflow_ref/],
-    [edit(APPROVE_POLICY_FILE, "event_name: pull_request_target", "event_name: pull_request_target|pull_request"), /event_name is "pull_request_target\|pull_request", expected "pull_request_target"/],
-    [edit(APPROVE_POLICY_FILE, "subject: repo:a11ign@320310787/lab@777:pull_request", "subject_pattern: repo:a11ign@320310787/lab@777:.*"), /has subject_pattern, expected subject/],
+    [edit(APPROVE_POLICY_FILE, "event_name: workflow_run", "event_name: pull_request_target"), /event_name is "pull_request_target", expected "workflow_run"/],
+    [edit(APPROVE_POLICY_FILE, "event_name: workflow_run", "event_name: workflow_run|pull_request_target"), /event_name is "workflow_run\|pull_request_target", expected "workflow_run"/],
+    [edit(APPROVE_POLICY_FILE, "lab@777:ref:refs/heads/main", "lab@777:pull_request"), /subject tail is ":pull_request", expected ":ref:refs\/heads\/main"/],
+    [edit(APPROVE_POLICY_FILE, "subject: repo:a11ign@320310787/lab@777:ref:refs/heads/main", "subject_pattern: repo:a11ign@320310787/lab@777:.*"), /has subject_pattern, expected subject/],
     [edit(APPROVE_POLICY_FILE, "@320310787", "@1"), /subject owner id is "1"/],
-    [edit(APPROVE_POLICY_FILE, "lab@777", "lab"), /subject is "repo:a11ign@320310787\/lab:pull_request", expected repo:a11ign@320310787\/<repo>@<repository id>/],
+    [edit(APPROVE_POLICY_FILE, "lab@777", "lab"), /subject is "repo:a11ign@320310787\/lab:ref:refs\/heads\/main", expected repo:a11ign@320310787\/<repo>@<repository id>:ref:refs\/heads\/main/],
     [edit(APPROVE_POLICY_FILE, "issuer: https://token.actions.githubusercontent.com", "issuer: https://example.com"), /issuer is "https:\/\/example\.com"/],
     [edit(APPROVE_POLICY_FILE, /permissions:/, "audience: x\npermissions:"), /has the key audience/],
     [edit(APPROVE_POLICY_FILE, / {2}actor: /, "  ref: .*\n  actor: "), /claim_pattern has the claim ref/],
@@ -495,9 +568,11 @@ test("the guard policy is refused unless it is main's copy of this workflow with
   const refused: [AutoFiles, RegExp][] = [
     [edit(GUARD_POLICY_FILE, / {2}actions: write\n/, ""), /permissions are/],
     [edit(GUARD_POLICY_FILE, / {2}actions: write\n/, "  actions: write\n  contents: write\n"), /permissions are/],
-    [edit(GUARD_POLICY_FILE, "ref:refs/heads/main)", "ref:refs/heads/x)"), /subject_pattern tail/],
+    [edit(GUARD_POLICY_FILE, "lab@777:ref:refs/heads/main", "lab@777:ref:refs/heads/x"), /subject_pattern tail/],
+    [edit(GUARD_POLICY_FILE, "lab@777:ref:refs/heads/main", "lab@777:(pull_request|ref:refs/heads/main)"), /subject_pattern tail is ":\(pull_request\|ref:refs\/heads\/main\)", expected ":ref:refs\/heads\/main"/],
+    [edit(GUARD_POLICY_FILE, "event_name: workflow_run", "event_name: pull_request_target|workflow_run"), /event_name is "pull_request_target\|workflow_run", expected "workflow_run"/],
     [edit(GUARD_POLICY_FILE, "@refs/heads/main", "@refs/heads/x"), /job_workflow_ref/],
-    [edit(GUARD_POLICY_FILE, "pull_request_target|workflow_run", "workflow_dispatch"), /event_name is "workflow_dispatch"/],
+    [edit(GUARD_POLICY_FILE, "event_name: workflow_run", "event_name: workflow_dispatch"), /event_name is "workflow_dispatch"/],
     [edit(GUARD_POLICY_FILE, "subject_pattern:", "subject:"), /has subject, expected subject_pattern/],
   ];
   for (const [files, message] of refused) {
