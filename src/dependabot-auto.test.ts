@@ -19,7 +19,7 @@ import {
   readAutoFiles, verifyPolicies, type AutoFiles,
 } from "./dependabot-auto.ts";
 import { APPROVAL_MARKER, LOG_PATTERNS } from "./dependabot-auto-scripts.ts";
-import { jobOf, withJob, type Call, type Context, type JobRun, type Route } from "./dependabot-auto.fixtures/harness.ts";
+import { evaluate, jobOf, withJob, type Call, type Context, type JobRun, type Route } from "./dependabot-auto.fixtures/harness.ts";
 
 const FIXTURES = fileURLToPath(new URL("./dependabot-auto.fixtures/", import.meta.url));
 const fixture = (name: string): string => readFileSync(`${FIXTURES}${name}`, "utf8");
@@ -309,12 +309,12 @@ const LOST_RUNNER_LOG = [`${ts} The runner has received a shutdown signal. This 
 const NETWORK_LOG = [`${ts} npm error code ENOTFOUND`, `${ts} getaddrinfo ENOTFOUND registry.npmjs.org`].join("\n");
 const LOST_RUNNER_BESIDE_AN_ASSERTION = [LOST_RUNNER_LOG, `${ts} FAIL src/b.test.ts > lost`].join("\n");
 
-type Red = { event?: string; branch?: string; attempt?: number; conclusion?: string; pulls?: number[]; sha?: string };
-function failedRun({ event = "pull_request", branch = "dependabot/npm_and_yarn/npm-minor-and-patch-1", attempt = 1, conclusion = "failure", pulls = [5], sha = HEAD }: Red = {}): Context {
+type Red = { event?: string; branch?: string; attempt?: number; conclusion?: string; pulls?: number[]; sha?: string; action?: string };
+function failedRun({ event = "pull_request", branch = "dependabot/npm_and_yarn/npm-minor-and-patch-1", attempt = 1, conclusion = "failure", pulls = [5], sha = HEAD, action = "completed" }: Red = {}): Context {
   return {
     github: {
       event_name: "workflow_run", repository: REPO, token: "TOKEN-github",
-      event: { action: "completed", workflow_run: { id: RUN_ID, run_attempt: attempt, conclusion, event, head_branch: branch, head_sha: sha, html_url: `https://github.com/${REPO}/actions/runs/${RUN_ID}`, head_repository: { full_name: REPO }, pull_requests: pulls.map((number) => ({ number })) } },
+      event: { action, workflow_run: { id: RUN_ID, run_attempt: attempt, conclusion, event, head_branch: branch, head_sha: sha, html_url: `https://github.com/${REPO}/actions/runs/${RUN_ID}`, head_repository: { full_name: REPO }, pull_requests: pulls.map((number) => ({ number })) } },
     },
   };
 }
@@ -434,6 +434,15 @@ test("a merge-queue entry that fails is commented on the pull request its branch
   assert.deepEqual(reruns(run), [], "the queue ejected the entry; there is no run to rerun into it");
   assert.equal(comments(run).length, 1);
   assert.ok(bodyOf(run).startsWith(`<!-- dependabot-auto:red ${"d".repeat(40)} ${RUN_ID}/1 -->`));
+});
+
+test("a requested ci run never starts approve or red, only withdraw (A11-534, Decisions (Chairman, 2026-12-05))", () => {
+  assert.equal(red({ action: "requested" }).ran, false, "red stays gated on completed, even for a payload that names a failure");
+  assert.equal(approve(PATCH, { action: "requested" }).ran, false, "approve stays gated on completed");
+  assert.equal(withdraw(A_PERSONS_PUSH, [A_PERSONS_COMMIT]).ran, true, "positive control: requested starts withdraw");
+  assert.equal(red({}).ran, true, "positive control: the same run, completed, starts red");
+  const triggered = Object.entries(workflow.jobs).filter(([name]) => evaluate(jobOf(name).if ?? "", ciRun({ actor: "octocat", action: "requested" })) || evaluate(jobOf(name).if ?? "", ciRun({ action: "requested" })));
+  assert.deepEqual(triggered.map(([name]) => name), ["withdraw"]);
 });
 
 test("only a failed run for a Dependabot pull request starts the job, and only a pull request Dependabot authored is handled", () => {
