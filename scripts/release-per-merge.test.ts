@@ -1,13 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse } from "yaml";
-import { afterVersionCommand, assertWorkflowsHeld, buildRelease, changelogEntry, loneDirOf, namesARelease, parseReleaseTag, releaseAssets, unreleasedChangesets, workflowsTree } from "./release-per-merge.ts";
+import { afterVersionCommand, assertWorkflowsHeld, buildRelease, changelogEntry, loneDirOf, namesARelease, parseReleaseTag, releaseAssets, requirementNames, sbomCheck, sbomPlan, unreleasedChangesets, workflowsTree } from "./release-per-merge.ts";
+import { declareModule, TYPE_STRIPPING_ENV } from "./node-with-types.ts";
 
 // WHAT THIS PINS, AND HOW IT READS THE WORKFLOW. `release-per-merge.yml` is read as YAML and judged on STRUCTURE (keys, permissions, `needs`,
 // `if`), never on words: the file's comments explain WHY in the very words a text match would find. The version logic is not read at all:
@@ -63,7 +64,9 @@ export function violations(workflow: Workflow): string[] {
 function publishViolations(workflow: Workflow): string[] {
   const found: string[] = [];
   const holders = Object.entries(workflow.jobs).filter(([, job]) => permissionsOf(job, workflow)["id-token"] === "write");
-  if (holders.length !== 1) found.push(`publish permission: ${holders.length} jobs hold id-token: write, expected exactly the publishing one`);
+  // `publish` mints the npm token and `attest` mints the attestation's: those two, each in the environment limited to `main`, and no other job.
+  const names = holders.map(([name]) => name).sort();
+  if (names.join() !== "attest,publish") found.push(`publish permission: ${names.join(",") || "no job"} hold id-token: write, expected exactly the publishing one and the attesting one`);
   for (const [name, job] of holders) {
     if (job.environment !== "npm-publish") found.push(`publish permission: ${name} holds id-token: write outside the npm-publish environment`);
     if (!/inputs\.kind == 'npm'/.test(job.if ?? "")) found.push(`publish permission: ${name} holds id-token: write and is not restricted to the npm kind`);
@@ -101,11 +104,11 @@ test("the workflow is as the direction says: no property violated", () => {
   assert.deepEqual(violations(workflow), []);
 });
 
-test("the publish job holds the OIDC permission in the environment limited to main, and the other jobs never hold it", () => {
+test("the publish and attest jobs hold the OIDC permission, each in the environment limited to main, and the other jobs never hold it", () => {
   const workflow = real();
   const holders = Object.entries(workflow.jobs).filter(([, job]) => job.permissions?.["id-token"] === "write");
-  assert.deepEqual(holders.map(([name]) => name), ["publish"]);
-  assert.equal(holders[0][1].environment, "npm-publish");
+  assert.deepEqual(holders.map(([name]) => name), ["publish", "attest"]);
+  for (const [, job] of holders) assert.equal(job.environment, "npm-publish");
 });
 
 test("every property has a control that is REFUSED, naming the property", () => {
@@ -118,7 +121,9 @@ test("every property has a control that is REFUSED, naming the property", () => 
     ["the gate wait removed", mutate((w) => void (w.jobs.version.needs = [])), /^gate wait: version writes without waiting for gate|^gate wait: tag writes/],
     ["the gate job removed", mutate((w) => void delete w.jobs.gate), /^gate wait: there is no gate job/],
     ["the publish permission on the tag kind", mutate((w) => void (w.jobs.publish.if = "needs.version.outputs.released == 'true'")), /^publish permission: publish .* not restricted to the npm kind/],
-    ["the publish permission on a second job", mutate((w) => void (w.jobs.version.permissions = { contents: "read", "id-token": "write" })), /^publish permission: 2 jobs hold id-token/],
+    ["the publish permission on a second job", mutate((w) => void (w.jobs.version.permissions = { contents: "read", "id-token": "write" })), /^publish permission: attest,publish,version hold id-token/],
+    ["the attest job outside its environment", mutate((w) => void delete w.jobs.attest.environment), /^publish permission: attest holds id-token: write outside the npm-publish environment/],
+    ["the attest job on the tag kind", mutate((w) => void (w.jobs.attest.if = "needs.version.outputs.released == 'true'")), /^publish permission: attest .* not restricted to the npm kind/],
     ["the publish job outside its environment", mutate((w) => void delete w.jobs.publish.environment), /^publish permission: publish holds id-token: write outside the npm-publish environment/],
     ["a release that can be cancelled", mutate((w) => void (w.concurrency = { group: "release", "cancel-in-progress": true })), /^concurrency: cancel-in-progress/],
     ["no concurrency at all", mutate((w) => void delete w.concurrency), /^concurrency: no group/],
@@ -699,4 +704,287 @@ test("the workflow reads the tip after the caller's code has run, hands it to th
   const check = index(tagSteps, /release-per-merge\.ts check-workflows/);
   const push = index(tagSteps, /\bgit push\b/);
   assert.ok(check >= 0 && push >= 0 && check < push, "the tag job checks the tip's workflows before it pushes");
+});
+
+// ---- the SBOM a release carries (A11-546) -----------------------------------------------------------------------------------------------------
+
+type Released = { name: string; version: string; dir: string; tag: string };
+const RELEASED: Released[] = [
+  { name: "@a11ign/judge", version: "0.4.0", dir: "packages/judge", tag: "@a11ign/judge@0.4.0" },
+  { name: "@a11ign/scorer", version: "0.2.2", dir: "packages/scorer", tag: "@a11ign/scorer@0.2.2" },
+];
+
+/** What syft writes for a directory scan: each package a `library`, and each `package.json` it read a `file` with no version. Both are in `components`. */
+const bom = (...names: string[]) => ({
+  bomFormat: "CycloneDX",
+  specVersion: "1.7",
+  components: [
+    ...names.map((name) => ({ type: "library", name, version: "1.0.0" })),
+    ...names.map((name) => ({ type: "file", name: `/node_modules/.pnpm/${name}/package.json` })),
+  ],
+});
+
+/** A checkout with the two packages' manifests and a requirements file, and a directory of SBOM files the test fills. */
+function inSbomScratch(body: (root: string, sboms: string) => void): void {
+  const root = mkdtempSync(join(tmpdir(), "release-per-merge-sbom-"));
+  try {
+    write(root, "packages/judge/package.json", JSON.stringify({ name: "@a11ign/judge", dependencies: { "@a11ign/evidence": "workspace:^", yaml: "2.9.1" }, devDependencies: { vitest: "1.0.0" } }));
+    write(root, "packages/scorer/package.json", JSON.stringify({ name: "@a11ign/scorer", dependencies: { "@a11ign/evidence": "workspace:^" } }));
+    write(root, "packages/scorer/requirements.txt", "# pins\nhuggingface-hub==0.36.2\nNumPy==2.5.1  # the arrays\n-r other.txt\n\ntorch==2.13.0\n");
+    mkdirSync(join(root, "sboms"));
+    body(root, join(root, "sboms"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** Every file a release of RELEASED owes, in a state `sbomCheck` passes. */
+function writeGoodSboms(root: string, sboms: string): void {
+  write(sboms, "a11ign-judge-0.4.0.cdx.json", JSON.stringify(bom("@a11ign/judge", "@a11ign/evidence", "yaml")));
+  write(sboms, "a11ign-scorer-0.2.2.cdx.json", JSON.stringify(bom("@a11ign/scorer", "@a11ign/evidence")));
+  write(sboms, "a11ign-scorer-0.2.2.python.cdx.json", JSON.stringify(bom("huggingface-hub", "numpy", "torch")));
+}
+
+const planFor = (root: string, pythonRequirements = "packages/scorer/requirements.txt") => sbomPlan({ cwd: root, packages: RELEASED, pythonRequirements });
+
+test("sbomPlan names each package's file from its npm name, and the python file beside the package whose directory holds the requirements", () => {
+  inSbomScratch((root) => {
+    const plan = planFor(root);
+    assert.deepEqual(plan.map(({ file }) => file), ["a11ign-judge-0.4.0.cdx.json", "a11ign-scorer-0.2.2.cdx.json"], "`@` dropped and `/` turned to `-`");
+    assert.deepEqual(plan.map(({ pythonFile }) => pythonFile), ["", "a11ign-scorer-0.2.2.python.cdx.json"], "only the scorer's directory holds the file");
+    assert.deepEqual(plan.map(({ files }) => files), [["a11ign-judge-0.4.0.cdx.json"], ["a11ign-scorer-0.2.2.cdx.json", "a11ign-scorer-0.2.2.python.cdx.json"]]);
+    assert.deepEqual(plan[1], { name: "@a11ign/scorer", version: "0.2.2", dir: "packages/scorer", tag: "@a11ign/scorer@0.2.2", safe: "a11ign-scorer", file: "a11ign-scorer-0.2.2.cdx.json", pythonFile: "a11ign-scorer-0.2.2.python.cdx.json", requirements: "packages/scorer/requirements.txt", files: ["a11ign-scorer-0.2.2.cdx.json", "a11ign-scorer-0.2.2.python.cdx.json"] });
+  });
+});
+
+test("sbomPlan: an unscoped name is its own safe name, no input owes no python file, and one the release does not move is owed to no one", () => {
+  inSbomScratch((root) => {
+    assert.equal(sbomPlan({ cwd: root, packages: [{ name: "plain", version: "1.0.0", dir: ".", tag: "v1.0.0" }] })[0].file, "plain-1.0.0.cdx.json");
+    assert.deepEqual(planFor(root, "").map(({ pythonFile }) => pythonFile), ["", ""]);
+    assert.deepEqual(sbomPlan({ cwd: root, packages: [RELEASED[0]], pythonRequirements: "packages/scorer/requirements.txt" }).map(({ pythonFile }) => pythonFile), [""], "the scorer is not in this release");
+  });
+});
+
+test("sbomPlan gives the python file to the deepest package that holds the file, and the root package holds every path", () => {
+  inSbomScratch((root) => {
+    const nested = [{ name: "outer", version: "1.0.0", dir: ".", tag: "v1.0.0" }, { name: "inner", version: "2.0.0", dir: "packages/scorer", tag: "inner@2.0.0" }];
+    assert.deepEqual(sbomPlan({ cwd: root, packages: nested, pythonRequirements: "packages/scorer/requirements.txt" }).map(({ pythonFile }) => pythonFile), ["", "inner-2.0.0.python.cdx.json"]);
+    assert.deepEqual(sbomPlan({ cwd: root, packages: nested.slice(0, 1), pythonRequirements: "packages/scorer/requirements.txt" }).map(({ pythonFile }) => pythonFile), ["outer-1.0.0.python.cdx.json"]);
+    assert.equal(sbomPlan({ cwd: root, packages: [{ name: "scorer-two", version: "1.0.0", dir: "packages/scorer-two", tag: "t" }], pythonRequirements: "packages/scorer/requirements.txt" })[0].pythonFile, "", "a directory whose name only starts the same does not hold the file");
+  });
+});
+
+test("sbomPlan refuses a requirements file that is not there, and one outside the repository", () => {
+  inSbomScratch((root) => {
+    assert.throws(() => planFor(root, "packages/scorer/requirement.txt"), /python-requirements is 'packages\/scorer\/requirement\.txt', and no file is there/);
+    for (const outside of ["/etc/passwd", "../x.txt", ".."]) assert.throws(() => planFor(root, outside), /it is a file inside the repository/, outside);
+  });
+});
+
+test("requirementNames reads the names pip would, and none of a comment, an option, a blank line or a bare URL", () => {
+  assert.deepEqual(requirementNames("# c\nFoo_Bar==1.0\nbaz.qux>=2  # x\n  spaced == 3\nextra[all]==1\n-r other.txt\n--index-url https://x\n\ngit+https://example.test/r.git\nhttps://example.test/p.whl\n"), ["foo-bar", "baz-qux", "spaced", "extra"]);
+});
+
+test("sbomCheck passes a release that has every file, each listing its package's direct dependencies, and says what it read", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    const { problems, checked } = sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) });
+    assert.deepEqual(problems, []);
+    assert.equal(checked.length, 3, "positive control: the three files were read, so no problem is not an empty read");
+    assert.match(checked[0], /^@a11ign\/judge@0\.4\.0 a11ign-judge-0\.4\.0\.cdx\.json: 3 components, lists 2 direct dependencies$/);
+  });
+});
+
+test("sbomCheck refuses a missing file, naming it, for the npm one and for the python one", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    rmSync(join(sboms, "a11ign-judge-0.4.0.cdx.json"));
+    rmSync(join(sboms, "a11ign-scorer-0.2.2.python.cdx.json"));
+    assert.deepEqual(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems, [
+      "@a11ign/judge@0.4.0 a11ign-judge-0.4.0.cdx.json: missing, no such file",
+      "@a11ign/scorer@0.2.2 a11ign-scorer-0.2.2.python.cdx.json: missing, no such file",
+    ]);
+  });
+});
+
+test("sbomCheck refuses a file that is not JSON, not CycloneDX, or lists nothing, and a list of only the files syft read", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    const bad = (file: string, text: string) => write(sboms, file, text);
+    const problemsOf = () => sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems;
+    bad("a11ign-judge-0.4.0.cdx.json", "{ not json");
+    assert.match(problemsOf()[0], /^@a11ign\/judge@0\.4\.0 a11ign-judge-0\.4\.0\.cdx\.json: unreadable, not JSON/);
+    bad("a11ign-judge-0.4.0.cdx.json", "null");
+    assert.match(problemsOf()[0], /bomFormat is not "CycloneDX"/);
+    bad("a11ign-judge-0.4.0.cdx.json", JSON.stringify({ bomFormat: "SPDX", components: [{ type: "library", name: "yaml" }] }));
+    assert.match(problemsOf()[0], /bomFormat is not "CycloneDX"/);
+    bad("a11ign-judge-0.4.0.cdx.json", JSON.stringify({ bomFormat: "CycloneDX", specVersion: "1.7" }));
+    assert.match(problemsOf()[0], /empty, it lists no component$/);
+    bad("a11ign-judge-0.4.0.cdx.json", JSON.stringify({ bomFormat: "CycloneDX", components: [] }));
+    assert.match(problemsOf()[0], /empty, it lists no component$/);
+    bad("a11ign-judge-0.4.0.cdx.json", JSON.stringify({ bomFormat: "CycloneDX", components: [{ type: "file", name: "/package.json" }] }));
+    assert.match(problemsOf()[0], /empty, it lists no component$/, "the one `package.json` syft lists as a file is not a dependency");
+  });
+});
+
+test("sbomCheck refuses a file that omits a direct dependency, names it, and does not ask for a dev dependency", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    write(sboms, "a11ign-judge-0.4.0.cdx.json", JSON.stringify(bom("@a11ign/judge", "@a11ign/evidence")));
+    assert.deepEqual(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems, ["@a11ign/judge@0.4.0 a11ign-judge-0.4.0.cdx.json: does not list its direct dependency yaml"]);
+    write(sboms, "a11ign-scorer-0.2.2.python.cdx.json", JSON.stringify(bom("numpy", "torch")));
+    assert.deepEqual(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems.at(-1), "@a11ign/scorer@0.2.2 a11ign-scorer-0.2.2.python.cdx.json: does not list its direct dependency huggingface-hub");
+  });
+});
+
+test("sbomCheck reads a python name as pip does, so `NumPy` is `numpy`, and an npm name exactly", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    write(sboms, "a11ign-scorer-0.2.2.python.cdx.json", JSON.stringify(bom("Huggingface_Hub", "NUMPY", "Torch")));
+    assert.deepEqual(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems, []);
+    write(sboms, "a11ign-judge-0.4.0.cdx.json", JSON.stringify(bom("@a11ign/judge", "@a11ign/evidence", "YAML")));
+    assert.equal(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems.length, 1, "npm names are case-sensitive");
+  });
+});
+
+// RUN, NOT CALLED: the script as the workflow starts it, over a manifest `release.json` and a directory, and the exit status and words the step ends with.
+function runSbomCommand(command: "sbom-plan" | "sbom-check", root: string, args: string[], env: Record<string, string> = {}) {
+  const toolDir = join(root, ".release-tool", "scripts");
+  mkdirSync(toolDir, { recursive: true });
+  declareModule(join(root, ".release-tool"));
+  writeFileSync(join(toolDir, "release-per-merge.ts"), readFileSync(fileURLToPath(new URL("./release-per-merge.ts", import.meta.url))));
+  write(root, "release.json", JSON.stringify({ released: true, sha: "x", packages: RELEASED }));
+  const run = spawnSync("node", [join(toolDir, "release-per-merge.ts"), command, ...args], { cwd: root, encoding: "utf8", env: { ...process.env, ...TYPE_STRIPPING_ENV, PYTHON_REQUIREMENTS: "packages/scorer/requirements.txt", ...env } });
+  return { status: run.status, out: run.stdout, err: run.stderr };
+}
+
+test("sbom-check run as the workflow runs it exits 0 and prints a line per file for a good release", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    const { status, out } = runSbomCommand("sbom-check", root, [sboms, join(root, "release.json")]);
+    assert.equal(status, 0);
+    assert.equal(out.trim().split("\n").length, 3);
+  });
+});
+
+test("sbom-check run as the workflow runs it exits 1, names each problem and what is withheld, for a release with a file missing and a dependency absent", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    rmSync(join(sboms, "a11ign-scorer-0.2.2.cdx.json"));
+    write(sboms, "a11ign-judge-0.4.0.cdx.json", JSON.stringify(bom("@a11ign/judge", "@a11ign/evidence")));
+    const { status, err } = runSbomCommand("sbom-check", root, [sboms, join(root, "release.json"), "Nothing published."]);
+    assert.equal(status, 1);
+    assert.match(err, /::error::@a11ign\/scorer@0\.2\.2 a11ign-scorer-0\.2\.2\.cdx\.json: missing, no such file/);
+    assert.match(err, /::error::@a11ign\/judge@0\.4\.0 a11ign-judge-0\.4\.0\.cdx\.json: does not list its direct dependency yaml/);
+    assert.match(err, /2 problems above\. Nothing published\.$/m);
+  });
+});
+
+test("sbom-check with no SBOM directory at all is refused for every file, not read as nothing to check", () => {
+  inSbomScratch((root) => {
+    const { status, err } = runSbomCommand("sbom-check", root, [join(root, "no-such-dir"), join(root, "release.json")]);
+    assert.equal(status, 1);
+    assert.equal((err.match(/missing, no such file/g) ?? []).length, 3);
+  });
+});
+
+test("sbom-plan run as the workflow runs it prints a tab-separated line per package, and writes the matrix to GITHUB_OUTPUT", () => {
+  inSbomScratch((root) => {
+    const output = join(root, "github-output");
+    writeFileSync(output, "");
+    const { status, out } = runSbomCommand("sbom-plan", root, [join(root, "release.json")], { GITHUB_OUTPUT: output });
+    assert.equal(status, 0);
+    assert.deepEqual(out.trim().split("\n").map((line) => line.split("\t")), [
+      ["@a11ign/judge", "0.4.0", "packages/judge", "@a11ign/judge@0.4.0", "a11ign-judge-0.4.0.cdx.json"],
+      ["@a11ign/scorer", "0.2.2", "packages/scorer", "@a11ign/scorer@0.2.2", "a11ign-scorer-0.2.2.cdx.json", "a11ign-scorer-0.2.2.python.cdx.json"],
+    ]);
+    const [line] = readFileSync(output, "utf8").trim().split("\n");
+    assert.ok(line.startsWith("packages="), "one output line, which a matrix reads with fromJSON");
+    assert.deepEqual(JSON.parse(line.slice("packages=".length)).map((entry: { file: string }) => entry.file), ["a11ign-judge-0.4.0.cdx.json", "a11ign-scorer-0.2.2.cdx.json"]);
+  });
+});
+
+// ---- the workflow's side of it, read as YAML ---------------------------------------------------------------------------------------------------
+
+const SHA_PINNED = /^[\w.-]+\/[\w./-]+@[0-9a-f]{40}$/;
+const usesOf = (job: Job): string[] => (job.steps ?? []).flatMap((step) => step.uses ?? []);
+const stepIndex = (steps: Step[], test: (step: Step) => boolean): number => steps.findIndex(test);
+
+test("the publish job builds and checks every SBOM before it publishes, and uploads them for the jobs after it", () => {
+  const { jobs } = real();
+  const steps = jobs.publish.steps ?? [];
+  const run = (step: Step) => step.run ?? "";
+  const deploy = stepIndex(steps, (step) => /pnpm --filter "\$name" deploy --legacy --prod/.test(run(step)));
+  const scan = stepIndex(steps, (step) => /"\$SYFT" scan "dir:/.test(run(step)));
+  const check = stepIndex(steps, (step) => /release-per-merge\.ts sbom-check/.test(run(step)));
+  const upload = stepIndex(steps, (step) => /^actions\/upload-artifact@/.test(step.uses ?? "") && step.with?.name === "release-sboms");
+  const publish = stepIndex(steps, (step) => /changeset publish/.test(run(step)));
+  assert.ok([deploy, scan, check, upload, publish].every((index) => index >= 0), `positive control: every step was found (${[deploy, scan, check, upload, publish]})`);
+  assert.ok(deploy === scan && scan === check && check < upload && upload < publish, "one step deploys, scans and then refuses, the upload follows, and the publish is last: nothing is published without an SBOM");
+  assert.ok(run(steps[check]).indexOf("deploy --legacy") < run(steps[check]).indexOf("sbom-check"), "within that step the refusal reads files already written");
+  assert.equal(steps[upload].with?.["if-no-files-found"], "error");
+  assert.equal(steps[upload].with?.["retention-days"], 7);
+  assert.match(run(steps[check]), /sbom-check "\$sboms" "\$RUNNER_TEMP\/carry\/release\.json" "Nothing published\."/);
+  assert.match(run(steps[scan]), /--select-catalogers \+javascript-package-cataloger/, "a directory scan reads lockfiles, and the deployed tree has none: without this its SBOM is empty");
+  assert.match(run(steps[scan]), /"file:\$requirements"/, "the python pins are scanned too");
+});
+
+test("syft is pinned by an exact version and its action by commit, and the attestation action by commit", () => {
+  const { jobs } = real();
+  const syft = (jobs.publish.steps ?? []).find((step) => (step.uses ?? "").startsWith("anchore/sbom-action/download-syft@"));
+  assert.ok(syft, "positive control: the syft step was found");
+  assert.match(syft.uses ?? "", /^anchore\/sbom-action\/download-syft@[0-9a-f]{40}$/);
+  assert.match(String(syft.with?.["syft-version"]), /^v\d+\.\d+\.\d+$/);
+  const pinned = [...usesOf(jobs.publish), ...usesOf(jobs.attest)].filter((uses) => /attest-sbom|sbom-action/.test(uses));
+  assert.equal(pinned.length, 3, "positive control: the syft download and the two attestations");
+  for (const uses of pinned) assert.match(uses, SHA_PINNED);
+});
+
+test("the attest job runs after the publish, only when it succeeded, over a matrix of the planned packages, and attests the tarball the registry serves", () => {
+  const workflow = real();
+  const attest = workflow.jobs.attest as Job & { strategy?: { matrix?: { package?: string }; "fail-fast"?: boolean } };
+  assert.deepEqual(needsOf(attest).sort(), ["publish", "version"]);
+  assert.match(attest.if ?? "", /needs\.publish\.result == 'success'/);
+  assert.match(attest.if ?? "", /inputs\.kind == 'npm'/);
+  assert.deepEqual(permissionsOf(attest, workflow), { contents: "read", "id-token": "write", attestations: "write" });
+  assert.equal(attest.strategy?.matrix?.package, "${{ fromJSON(needs.version.outputs.packages) }}");
+  assert.equal(attest.strategy?.["fail-fast"], false, "one package's attestation failing does not leave the others unattested");
+  const steps = attest.steps ?? [];
+  const pack = steps.find((step) => /npm pack/.test(step.run ?? ""));
+  assert.match(pack?.run ?? "", /seq 1 10/);
+  assert.match(pack?.run ?? "", /sleep 15/);
+  const attests = steps.filter((step) => (step.uses ?? "").startsWith("actions/attest-sbom@"));
+  assert.deepEqual(attests.map((step) => step.with?.["sbom-path"]), ["${{ runner.temp }}/release-sboms/${{ matrix.package.file }}", "${{ runner.temp }}/release-sboms/${{ matrix.package.pythonFile }}"]);
+  for (const step of attests) assert.equal(step.with?.["subject-path"], "${{ steps.pack.outputs.tarball }}");
+  assert.equal(attests[0].if, undefined);
+  assert.equal(attests[1].if, "matrix.package.pythonFile != ''", "the python SBOM is attested only where there is one");
+  assert.ok(stepIndex(steps, (step) => step === pack) < stepIndex(steps, (step) => step === attests[0]), "the tarball is fetched before it is attested");
+});
+
+test("the tag job checks the SBOMs again before its first tag, and attaches each package's own files to its Release", () => {
+  const { jobs } = real();
+  const steps = jobs.tag.steps ?? [];
+  const check = stepIndex(steps, (step) => /release-per-merge\.ts sbom-check/.test(step.run ?? ""));
+  const push = stepIndex(steps, (step) => /\bgit push\b/.test(step.run ?? ""));
+  const download = stepIndex(steps, (step) => /^actions\/download-artifact@/.test(step.uses ?? "") && step.with?.name === "release-sboms");
+  const release = steps.find((step) => /gh release create/.test(step.run ?? ""));
+  assert.ok(download >= 0 && check >= 0 && push >= 0 && release, "positive control: the steps were found");
+  assert.ok(download < check && check < push, "the files are downloaded, checked, and only then is a tag pushed");
+  assert.match(steps[check].run ?? "", /"No tag is pushed\."/);
+  for (const step of [steps[download], steps[check]]) assert.equal(step.if ?? "inputs.kind == 'npm'", "inputs.kind == 'npm'", "kind tag releases nothing to a registry and makes no SBOM");
+  assert.match(release.run ?? "", /sbom-plan/);
+  assert.ok((release.run ?? "").indexOf("assets+=(") < (release.run ?? "").indexOf("gh release create"), "the files are on the command line of the call that creates the Release, so no Release exists without them");
+});
+
+test("the python-requirements input is a string that defaults to empty, so a caller that names none is unchanged", () => {
+  const { on } = real();
+  const inputs = (on?.workflow_call as { inputs: Record<string, { type?: string; default?: string; required?: boolean }> }).inputs;
+  assert.deepEqual({ ...inputs["python-requirements"] }, { description: inputs["python-requirements"] && (inputs["python-requirements"] as { description?: string }).description, required: false, type: "string", default: "" });
+});
+
+test("the version job plans the SBOM files for npm releases only, and exports them for the attest matrix", () => {
+  const { jobs } = real();
+  const plan = (jobs.version.steps ?? []).find((step) => /release-per-merge\.ts sbom-plan/.test(step.run ?? ""));
+  assert.match(plan?.if ?? "", /inputs\.kind == 'npm'/);
+  assert.equal((jobs.version as { outputs?: Record<string, string> }).outputs?.packages, "${{ steps.sboms.outputs.packages }}");
 });
