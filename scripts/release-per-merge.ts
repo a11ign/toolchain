@@ -34,6 +34,11 @@
 // caller uploaded earlier in the run, and `after-version` a command the `version` job runs, in the repository root with RELEASE_FILES set to the downloaded
 // artifact, after `changeset version` and before the release commit (`buildRelease`'s `afterVersion`): whatever it writes is in the commit that is tagged and
 // published. The `tag` job attaches the artifact's `assets/` to the lone package's Release (`releaseAssets`). A caller that sets neither is unchanged.
+//
+// A RELEASE CARRIES A CYCLONEDX SBOM PER PACKAGE (a11ign/a11ign A11-546). Provenance says how a package was built, not what is in it. `kind: npm` builds
+// each released package's SBOM BEFORE `changeset publish` (the `publish` job, from `pnpm deploy --prod`), so the refusal below stops a publish and
+// never leaves a published version with nothing to show for what is in it. `sbomPlan` names the files a release is owed, `sbomCheck` refuses a release whose
+// file is missing, unreadable, empty or lacks a direct dependency, and the `tag` job runs it again before it pushes a tag and attaches the files to the Release.
 import { execFileSync } from "node:child_process";
 import { appendFileSync, existsSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -405,6 +410,107 @@ export function pnpmSetup({ cwd, pnpmVersion }: { cwd: string; pnpmVersion: stri
   return { "pnpm-version": packageManager ? "" : pnpmVersion, cache: existsSync(join(cwd, "pnpm-lock.yaml")) ? "pnpm" : "" };
 }
 
+/** One package's SBOM files, named by the release manifest (`release.json`'s `.packages[]`). `files` is every file the package is owed, npm first. */
+export type SbomEntry = { name: string; version: string; dir: string; tag: string; safe: string; file: string; pythonFile: string; requirements: string; files: string[] };
+
+/** `@a11ign/judge` is `a11ign-judge`: the npm name with `@` dropped and `/` turned to `-`, so it is one path segment. @param {string} name */
+const safeName = (name: string) => name.replace(/^@/, "").replace(/\//g, "-");
+
+/** Whether `path` is the directory `dir` or lies inside it. The root directory holds every path. @param {string} dir @param {string} path */
+const insideDir = (dir: string, path: string) => dir === "." || path.startsWith(`${dir}/`);
+
+/**
+ * The repository-relative path the caller's `python-requirements` names, or "" when it names none. An absolute path or one that leaves the repository is refused, as `lone-package-dir` is.
+ * @param {string | undefined} input @returns {string}
+ */
+export function requirementsPathOf(input: string | undefined): string {
+  const named = (input ?? "").trim();
+  if (!named) return "";
+  const path = posix.normalize(named);
+  if (path.startsWith("/") || path === ".." || path.startsWith("../")) throw new Error(`python-requirements is '${named}'; it is a file inside the repository`);
+  return path;
+}
+
+/**
+ * The SBOM files a release is owed: `<safe name>-<version>.cdx.json` for every package, and `<safe name>-<version>.python.cdx.json` beside the one whose directory holds the
+ * `python-requirements` file (the deepest such directory, so a package nested in another keeps its own). A requirements file no released package holds is owed to no one:
+ * a release that does not move that package has nothing to say about its Python pins. A file that is not there is refused, because a typo would otherwise read as "no Python SBOM".
+ * @param {{ cwd: string, packages: { name: string, version: string, dir: string, tag: string }[], pythonRequirements?: string }} options @returns {SbomEntry[]}
+ */
+export function sbomPlan({ cwd, packages, pythonRequirements }: { cwd: string; packages: { name: string; version: string; dir: string; tag: string; }[]; pythonRequirements?: string; }): SbomEntry[] {
+  const requirements = requirementsPathOf(pythonRequirements);
+  if (requirements && !existsSync(join(cwd, requirements))) throw new Error(`python-requirements is '${requirements}', and no file is there at the release commit`);
+  const owner = packages.filter(({ dir }) => requirements && insideDir(dir, requirements)).sort((a, b) => b.dir.length - a.dir.length)[0];
+  return packages.map(({ name, version, dir, tag }) => {
+    const safe = safeName(name);
+    const python = owner?.name === name && owner.dir === dir;
+    const [file, pythonFile] = [`${safe}-${version}.cdx.json`, python ? `${safe}-${version}.python.cdx.json` : ""];
+    return { name, version, dir, tag, safe, file, pythonFile, requirements: python ? requirements : "", files: python ? [file, pythonFile] : [file] };
+  });
+}
+
+/** PEP 503 reads `Foo_Bar`, `foo.bar` and `foo-bar` as one name. @param {string} name */
+const pythonName = (name: string) => name.toLowerCase().replace(/[-_.]+/g, "-");
+
+/** The names a requirements file asks for. A comment, an option (`-r`, `--index-url`) and a bare URL or VCS line (`git+https://...`) name none. @param {string} text @returns {string[]} */
+export function requirementNames(text: string): string[] {
+  return text.split("\n").flatMap((line) => {
+    const name = /^([A-Za-z0-9][A-Za-z0-9._-]*)(?![\w.+:/-])/.exec(line.trim())?.[1];
+    return name ? [pythonName(name)] : [];
+  });
+}
+
+type CycloneDx = { bomFormat?: unknown; components?: unknown };
+
+/**
+ * What is wrong with one SBOM file, as lines; none is a file that holds what the release is owed. A component of type `file` (syft lists each `package.json` it read as one) is not a
+ * dependency, so an SBOM of nothing else is empty. `wanted` is each name the file must list.
+ * @param {{ path: string, label: string, wanted: string[], normalise: (name: string) => string }} options @returns {{ problems: string[], listed: number }}
+ */
+function readSbom({ path, label, wanted, normalise }: { path: string; label: string; wanted: string[]; normalise: (name: string) => string; }): { problems: string[]; listed: number; } {
+  if (!existsSync(path)) return { problems: [`${label}: missing, no such file`], listed: 0 };
+  let bom: CycloneDx;
+  try {
+    bom = JSON.parse(readFileSync(path, "utf8")) as CycloneDx;
+  } catch (error) {
+    return { problems: [`${label}: unreadable, not JSON (${(error as Error).message})`], listed: 0 };
+  }
+  if (bom === null || typeof bom !== "object" || bom.bomFormat !== "CycloneDX") return { problems: [`${label}: bomFormat is not "CycloneDX"`], listed: 0 };
+  const components = Array.isArray(bom.components) ? (bom.components as { name?: unknown; type?: unknown }[]) : [];
+  const listed = new Set(components.filter(({ type, name }) => type !== "file" && typeof name === "string").map(({ name }) => normalise(name as string)));
+  if (listed.size === 0) return { problems: [`${label}: empty, it lists no component`], listed: 0 };
+  return { problems: wanted.filter((name) => !listed.has(normalise(name))).map((name) => `${label}: does not list its direct dependency ${name}`), listed: listed.size };
+}
+
+/**
+ * THE REFUSAL (A11-546): every released package has its `.cdx.json` file in `dir`, a CycloneDX document that lists a component and every name in the package's own `dependencies`, read from
+ * `<package dir>/package.json` at the release commit. The Python file, where one is owed, lists every name its requirements file asks for. Returns what each file showed, and every problem.
+ * @param {{ cwd: string, dir: string, entries: SbomEntry[] }} options @returns {{ problems: string[], checked: string[] }}
+ */
+export function sbomCheck({ cwd, dir, entries }: { cwd: string; dir: string; entries: SbomEntry[]; }): { problems: string[]; checked: string[]; } {
+  const [problems, checked]: [string[], string[]] = [[], []];
+  const examine = (options: Parameters<typeof readSbom>[0]) => {
+    const result = readSbom(options);
+    problems.push(...result.problems);
+    if (result.problems.length === 0) checked.push(`${options.label}: ${result.listed} components, lists ${options.wanted.length} direct dependencies`);
+  };
+  for (const entry of entries) {
+    const manifest = JSON.parse(readFileSync(join(cwd, entry.dir, "package.json"), "utf8")) as { dependencies?: Record<string, string> };
+    // An alias (`"foo": "npm:bar@1"`) is listed by the name it installs, `bar`, so it cannot be asked for by `foo`.
+    examine({ path: join(dir, entry.file), label: `${entry.name}@${entry.version} ${entry.file}`, wanted: Object.entries(manifest.dependencies ?? {}).filter(([, range]) => !range.startsWith("npm:")).map(([name]) => name), normalise: (name) => name });
+    if (!entry.pythonFile) continue;
+    examine({ path: join(dir, entry.pythonFile), label: `${entry.name}@${entry.version} ${entry.pythonFile}`, wanted: requirementNames(readFileSync(join(cwd, entry.requirements), "utf8")), normalise: pythonName });
+  }
+  return { problems, checked };
+}
+
+/** @param {string} manifest the path of `release.json` @returns {{ name: string, version: string, dir: string, tag: string }[]} */
+function releasedPackages(manifest: string): { name: string; version: string; dir: string; tag: string; }[] {
+  const { packages } = JSON.parse(readFileSync(manifest, "utf8")) as { packages?: { name: string; version: string; dir: string; tag: string; }[] };
+  if (!Array.isArray(packages)) throw new Error(`${manifest} has no packages list`);
+  return packages;
+}
+
 /** @param {string | undefined} kind @returns {"npm" | "tag"} */
 function kindOf(kind: string | undefined): "npm" | "tag" {
   if (kind !== "npm" && kind !== "tag") throw new Error(`KIND is '${kind}'; it is npm or tag`);
@@ -417,26 +523,51 @@ function setOutputs(outputs: Record<string, string>) {
   if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, Object.entries(outputs).map(([k, v]) => `${k}=${v}\n`).join(""));
 }
 
+/** Prints one tab-separated line per package (name, version, dir, tag, then its files), and, in a workflow, the whole plan as the `packages` output a matrix reads. @param {{ cwd: string, manifest: string }} options */
+function sbomPlanCommand({ cwd, manifest }: { cwd: string; manifest: string; }) {
+  const entries = sbomPlan({ cwd, packages: releasedPackages(manifest), pythonRequirements: process.env.PYTHON_REQUIREMENTS });
+  for (const { name, version, dir, tag, files } of entries) console.log([name, version, dir, tag, ...files].join("\t"));
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `packages=${JSON.stringify(entries)}\n`);
+}
+
+/** Prints one line per file checked and exits 0, or names every problem, says what the refusal withholds, and exits 1. @param {{ cwd: string, dir: string, manifest: string, refusal: string }} options */
+function sbomCheckCommand({ cwd, dir, manifest, refusal }: { cwd: string; dir: string; manifest: string; refusal: string; }) {
+  const entries = sbomPlan({ cwd, packages: releasedPackages(manifest), pythonRequirements: process.env.PYTHON_REQUIREMENTS });
+  const { problems, checked } = sbomCheck({ cwd, dir, entries });
+  for (const line of checked) console.log(line);
+  if (problems.length === 0) return;
+  for (const problem of problems) console.error(`::error::${problem}`);
+  console.error(`A release carries a CycloneDX SBOM that lists each package's direct dependencies, and ${problems.length} problem${problems.length === 1 ? "" : "s"} above. ${refusal}`);
+  process.exitCode = 1;
+}
+
+/** `version`: build the release commit, write `release.json` beside the runner's temp files and say where it is. @param {string} cwd */
+function versionCommand(cwd: string) {
+  const afterVersion = process.env.AFTER_VERSION ? afterVersionCommand(process.env.AFTER_VERSION, process.env.RELEASE_FILES ?? "") : undefined;
+  const result = buildRelease({ cwd, changesetVersion: changesetVersionInCi, afterVersion, kind: kindOf(process.env.KIND), lonePackageDir: process.env.LONE_PACKAGE_DIR, tip: process.env.TIP || undefined });
+  if (!result.released) return setOutputs({ released: "false", reason: result.reason });
+  const manifest = join(process.env.RUNNER_TEMP ?? tmpdir(), "release.json");
+  writeFileSync(manifest, `${JSON.stringify(result, null, 2)}\n`);
+  return setOutputs({ released: "true", sha: result.sha, manifest });
+}
+
+/** Each command of the workflow's steps, by the name the workflow gives it. */
+const COMMANDS: Record<string, (cwd: string, args: string[]) => unknown> = {
+  plan: (cwd) => setOutputs({ count: String(unreleasedChangesets({ cwd }).unreleased.length) }),
+  setup: (cwd) => setOutputs(pnpmSetup({ cwd, pnpmVersion: process.env.PNPM_VERSION ?? "" })),
+  version: versionCommand,
+  "sbom-plan": (cwd, [manifest]) => sbomPlanCommand({ cwd, manifest }),
+  "sbom-check": (cwd, [dir, manifest, refusal]) => sbomCheckCommand({ cwd, dir, manifest, refusal: refusal ?? "Nothing is released." }),
+  "check-workflows": (cwd) => assertWorkflowsHeld({ cwd, commit: "HEAD", tip: process.env.TIP ?? "" }),
+  assets: (_cwd, [releaseFiles]) => console.log(releaseAssets(releaseFiles).join("\n")),
+  notes: (cwd, [dir, version]) => process.stdout.write(changelogEntry(readFileSync(join(cwd, dir, "CHANGELOG.md"), "utf8"), version)),
+};
+
 function main() {
   const [command, ...rest] = process.argv.slice(2);
-  const cwd = process.cwd();
-  if (command === "plan") {
-    const { unreleased } = unreleasedChangesets({ cwd });
-    return setOutputs({ count: String(unreleased.length) });
-  }
-  if (command === "setup") return setOutputs(pnpmSetup({ cwd, pnpmVersion: process.env.PNPM_VERSION ?? "" }));
-  if (command === "version") {
-    const afterVersion = process.env.AFTER_VERSION ? afterVersionCommand(process.env.AFTER_VERSION, process.env.RELEASE_FILES ?? "") : undefined;
-    const result = buildRelease({ cwd, changesetVersion: changesetVersionInCi, afterVersion, kind: kindOf(process.env.KIND), lonePackageDir: process.env.LONE_PACKAGE_DIR, tip: process.env.TIP || undefined });
-    if (!result.released) return setOutputs({ released: "false", reason: result.reason });
-    const manifest = join(process.env.RUNNER_TEMP ?? tmpdir(), "release.json");
-    writeFileSync(manifest, `${JSON.stringify(result, null, 2)}\n`);
-    return setOutputs({ released: "true", sha: result.sha, manifest });
-  }
-  if (command === "check-workflows") return assertWorkflowsHeld({ cwd, commit: "HEAD", tip: process.env.TIP ?? "" });
-  if (command === "assets") return void console.log(releaseAssets(rest[0]).join("\n"));
-  if (command === "notes") return process.stdout.write(changelogEntry(readFileSync(join(cwd, rest[0], "CHANGELOG.md"), "utf8"), rest[1]));
-  throw new Error(`unknown command '${command}': plan, setup, version, check-workflows, assets or notes`);
+  const run = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
+  if (!run) throw new Error(`unknown command '${command}': ${Object.keys(COMMANDS).join(", ")}`);
+  run(process.cwd(), rest);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) main();

@@ -9,7 +9,7 @@
 #   jobs:
 #     release:
 #       needs: [<the caller's own guards>]        # WHAT a repository checks before it publishes is the caller's, never this file's
-#       permissions: { contents: write, checks: read, id-token: write }    # a called workflow can only keep or reduce these
+#       permissions: { contents: write, checks: read, id-token: write, attestations: write }    # a called workflow can only keep or reduce these; EVERY kind needs attestations: write, see the SBOM note below
 #       concurrency: { group: release, cancel-in-progress: false }
 #       uses: a11ign/toolchain/.github/workflows/release-per-merge.yml@<full sha>
 #       with: { kind: npm, gate-check: gate }
@@ -43,6 +43,16 @@
 # in `version` (under `bash -eo pipefail`), in the repository root, with RELEASE_FILES set to that directory, after `changeset version` and before the release commit, only when a releasable package moved:
 # what it writes is in the commit that is tagged and published. It is the caller's code in the job that already runs the caller's code (`pnpm install`), with `contents: read`
 # and no credential, and a non-zero exit fails the job before any commit, so nothing is tagged or published. Both default to empty, and with both empty nothing changes.
+#
+# EVERY RELEASE OF A `kind: npm` CALLER CARRIES AN ATTESTED CYCLONEDX SBOM PER PACKAGE (A11-546). Provenance says how a package was built, not what is in it.
+# `publish` builds each released package's SBOM BEFORE `changeset publish`: `pnpm deploy --prod` lays the package's production dependency tree down as the
+# lockfile resolves it (siblings released in the same run included), and syft, pinned by version, reads it. `sbom-check` REFUSES the release, before anything
+# is published, unless every package has a CycloneDX file that lists a component and each of its direct dependencies. `tag` checks again before it pushes a tag,
+# and attaches the files to each package's Release. `attest` then binds each file to the TARBALL THE REGISTRY SERVES, so `gh attestation verify <tgz> --owner <org>
+# --predicate-type https://cyclonedx.org/bom` passes on what a consumer installs. The publish cannot be taken back, so a failure of `attest` turns the run red
+# and the refusal is the check before it. A caller needs `attestations: write` on its job (a called workflow can keep or reduce a permission and never gain one),
+# and `python-requirements` for a package that also ships Python pins. `kind: tag` publishes nothing and makes no SBOM, but its caller needs `attestations: write` all the same:
+# GitHub checks a called job's permissions against the caller's before any `if:` is read, so a caller without it fails at startup, for either kind.
 #
 # THE OIDC TOKEN NAMES THE CALLING WORKFLOW'S FILE, according to npm's trusted-publisher documentation ("validation checks the calling
 # workflow's name instead of the workflow that actually contains the publish command"). NOT VERIFIED BY A PUBLISH: the `toolchain` migration row
@@ -97,6 +107,11 @@ on:
         default: ""
       after-version:
         description: "A shell command run in the `version` job, in the repository root, after `changeset version` and only when a releasable package moved, before the release commit; what it writes is released. RELEASE_FILES is the downloaded `release-files` directory. A non-zero exit fails the job before any commit. Empty, none is run."
+        required: false
+        type: string
+        default: ""
+      python-requirements:
+        description: "A requirements file inside a released package's directory (a path from the repository root), whose pins get their own CycloneDX SBOM beside that package's. Empty, none."
         required: false
         type: string
         default: ""
@@ -168,6 +183,8 @@ jobs:
     outputs:
       released: ${{ steps.release.outputs.released || 'false' }}
       sha: ${{ steps.release.outputs.sha }}
+      # The SBOM files each released package is owed, as a JSON array (`sbom-plan`); the `attest` job's matrix. Empty where nothing is released or the kind is not npm.
+      packages: ${{ steps.sboms.outputs.packages }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -247,6 +264,16 @@ jobs:
           # Where the caller's artifact was downloaded, for its `after-version` command; unset where the caller named no artifact.
           if [ -n "$RELEASE_FILES_ARTIFACT" ]; then export RELEASE_FILES="$RUNNER_TEMP/release-files"; fi
           node .release-tool/scripts/release-per-merge.ts version | tee -a "$GITHUB_STEP_SUMMARY"
+      # Said here, in the job that holds the release commit and the caller's `python-requirements` file, so a file that is not there is refused before the bundle leaves.
+      - name: The SBOM files each released package is owed
+        id: sboms
+        if: steps.release.outputs.released == 'true' && inputs.kind == 'npm'
+        env:
+          MANIFEST: ${{ steps.release.outputs.manifest }}
+          PYTHON_REQUIREMENTS: ${{ inputs.python-requirements }}
+        # `bash` is `bash -eo pipefail`; the default `bash -e` has no pipefail, so `script | tee` took `tee`'s status and a script that died read as success (#3766).
+        shell: bash
+        run: node .release-tool/scripts/release-per-merge.ts sbom-plan "$MANIFEST" | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Carry the release commit to the jobs after this one, as a bundle
         if: steps.release.outputs.released == 'true'
         env:
@@ -280,6 +307,16 @@ jobs:
       - uses: actions/checkout@v7
         with:
           persist-credentials: false
+      # The same script the `version` job ran, for `sbom-check`. It is read from this file's own commit, and it is never the caller's.
+      - name: The release script, from the commit this workflow was read from
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: .release-tool
+          sparse-checkout: scripts/release-per-merge.ts
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
       - uses: actions/download-artifact@v8
         with:
           name: release-commit
@@ -288,6 +325,7 @@ jobs:
         env:
           SHA: ${{ needs.version.outputs.sha }}
         run: |
+          echo .release-tool >> .git/info/exclude
           git fetch --quiet "$RUNNER_TEMP/carry/release.bundle" HEAD
           git switch --detach FETCH_HEAD
           if [ "$(git rev-parse HEAD)" != "$SHA" ]; then
@@ -311,6 +349,48 @@ jobs:
       # A scoped package cannot publish under anything but `"access": "public"`.
       - name: Refuse unless the config says public
         run: node -e 'const c=require("./.changeset/config.json"); if (c.access !== "public") { console.error("access is " + c.access); process.exit(1) }'
+      # THE SBOM, BEFORE ANYTHING IS PUBLISHED: a version the registry has cannot be taken back, so a package with no SBOM is refused here and not after.
+      # syft is pinned by its exact version and its action by commit. `scripts/release-per-merge.ts sbom-plan` names the files, `sbom-check` is the refusal.
+      - name: syft, at the version this file pins
+        id: syft
+        uses: anchore/sbom-action/download-syft@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        with:
+          syft-version: v1.57.0
+      - name: One CycloneDX SBOM per package, from the dependency tree the lockfile resolves, and refused unless each lists its direct dependencies
+        env:
+          # Nothing the deployed dependencies run may fire here: this job holds the OIDC token, and the SBOM only reads files.
+          npm_config_ignore_scripts: "true"
+          SYFT: ${{ steps.syft.outputs.cmd }}
+          PACKAGES: ${{ needs.version.outputs.packages }}
+          PYTHON_REQUIREMENTS: ${{ inputs.python-requirements }}
+          SYFT_CHECK_FOR_APP_UPDATE: "false"
+        # Under pipefail so a failing `jq` ends the step red instead of feeding the loop nothing and writing no SBOM.
+        shell: bash
+        run: |
+          sboms="$RUNNER_TEMP/release-sboms"
+          mkdir "$sboms"
+          jq -c '.[]' <<< "$PACKAGES" | while IFS= read -r entry; do
+            name=$(jq -r .name <<< "$entry"); version=$(jq -r .version <<< "$entry"); safe=$(jq -r .safe <<< "$entry")
+            file=$(jq -r .file <<< "$entry"); python=$(jq -r .pythonFile <<< "$entry"); requirements=$(jq -r .requirements <<< "$entry")
+            # `--legacy`: pnpm 10 deploys only from a workspace with `inject-workspace-packages=true` unless told so, and a repository with one package has no workspace at all.
+            # Dependencies only, no dev ones: the tree a consumer installs, with a sibling released in this same run injected from the workspace and not looked for on the registry.
+            # Each command reads no stdin (`< /dev/null`), so none can swallow the packages this loop has still to read.
+            pnpm --filter "$name" deploy --legacy --prod "$RUNNER_TEMP/sbom-deploy/$safe" < /dev/null
+            # `directory` sources catalogue the lockfiles they find and not what is installed: the deployed tree has none, so it is the installed packages that are asked for.
+            "$SYFT" scan "dir:$RUNNER_TEMP/sbom-deploy/$safe" --select-catalogers +javascript-package-cataloger --source-name "$name" --source-version "$version" -o "cyclonedx-json=$sboms/$file" < /dev/null
+            if [ -n "$python" ]; then
+              "$SYFT" scan "file:$requirements" --source-name "$name" --source-version "$version" -o "cyclonedx-json=$sboms/$python" < /dev/null
+            fi
+          done
+          node .release-tool/scripts/release-per-merge.ts sbom-check "$sboms" "$RUNNER_TEMP/carry/release.json" "Nothing published." | tee -a "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+          retention-days: 7
+          if-no-files-found: error
+          # A failed `publish` is run again (the registry skips what it has), and the second run uploads the same name into the same workflow run.
+          overwrite: true
       # `changeset publish` skips a version the registry already has, which is what lets a failed release run again. Its own local tags are
       # never pushed from here: this job holds no write permission. Without `--tag` changesets passes `--tag latest` itself (it reads no
       # `publishConfig.tag`), so the caller's `dist-tag` is the only way to publish to another one.
@@ -318,6 +398,60 @@ jobs:
         run: pnpm exec changeset publish --tag ${{ inputs.dist-tag }}
         env:
           NPM_CONFIG_PROVENANCE: "true"
+
+  # THE ATTESTATION, AFTER THE PUBLISH: it binds each SBOM to the exact bytes the registry serves, which exist only once the publish has run. A failure here turns the run
+  # red and cannot take the publish back, so the refusal is `sbom-check` in `publish`, before it. It is not a `tag` job's `needs`: a release whose tags are not pushed would be
+  # re-run from the same state by `changeset publish` skipping a version the registry has, and an attestation that failed to reach the registry's lag is run again by hand.
+  # It holds `id-token: write` as `publish` does, so it sits in the same environment limited to `main` and runs for the npm kind alone.
+  attest:
+    needs: [version, publish]
+    if: inputs.kind == 'npm' && needs.version.outputs.released == 'true' && needs.publish.result == 'success'
+    runs-on: ubuntu-latest
+    environment: npm-publish
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      fail-fast: false
+      matrix:
+        package: ${{ fromJSON(needs.version.outputs.packages) }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ inputs.node-version }}
+      # The subject is the tarball a consumer installs, fetched back from the registry: `gh attestation verify <tarball>` then checks what `npm install` unpacks. The registry
+      # can serve a version a minute after the publish said it was there, so it is asked again, ten times, fifteen seconds apart.
+      - name: The published tarball, from the registry
+        id: pack
+        env:
+          NAME: ${{ matrix.package.name }}
+          VERSION: ${{ matrix.package.version }}
+        run: |
+          mkdir "$RUNNER_TEMP/tarballs"
+          for attempt in $(seq 1 10); do
+            if tarball=$(npm pack "$NAME@$VERSION" --silent --pack-destination "$RUNNER_TEMP/tarballs") && [ -n "$tarball" ]; then
+              echo "tarball=$RUNNER_TEMP/tarballs/$tarball" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "$NAME@$VERSION is not on the registry yet (attempt $attempt of 10)"
+            sleep 15
+          done
+          echo "::error::$NAME@$VERSION is not on the registry after ten tries, so its SBOM is not attested"
+          exit 1
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        with:
+          subject-path: ${{ steps.pack.outputs.tarball }}
+          sbom-path: ${{ runner.temp }}/release-sboms/${{ matrix.package.file }}
+      - uses: actions/attest-sbom@c604332985a26aa8cf1bdc465b92731239ec6b9e # v4.1.0
+        if: matrix.package.pythonFile != ''
+        with:
+          subject-path: ${{ steps.pack.outputs.tarball }}
+          sbom-path: ${{ runner.temp }}/release-sboms/${{ matrix.package.pythonFile }}
 
   tag:
     needs: [version, publish]
@@ -349,6 +483,11 @@ jobs:
         with:
           name: ${{ inputs.release-files }}
           path: ${{ runner.temp }}/release-files
+      - uses: actions/download-artifact@v8
+        if: inputs.kind == 'npm'
+        with:
+          name: release-sboms
+          path: ${{ runner.temp }}/release-sboms
       - name: Check out the release commit
         env:
           SHA: ${{ needs.version.outputs.sha }}
@@ -368,6 +507,14 @@ jobs:
         run: |
           git fetch --quiet origin +refs/heads/main:refs/remotes/origin/main
           node .release-tool/scripts/release-per-merge.ts check-workflows
+      # The refusal again, before the first tag: the artifact is what `publish` checked, and a Release that is cut with no SBOM cannot be amended by moving its tag.
+      - name: Every package has its SBOM, or no tag is pushed
+        if: inputs.kind == 'npm'
+        env:
+          PYTHON_REQUIREMENTS: ${{ inputs.python-requirements }}
+        # `bash` is `bash -eo pipefail`; the default `bash -e` has no pipefail, so `script | tee` took `tee`'s status and a script that died read as success (#3766).
+        shell: bash
+        run: node .release-tool/scripts/release-per-merge.ts sbom-check "$RUNNER_TEMP/release-sboms" "$RUNNER_TEMP/carry/release.json" "No tag is pushed." | tee -a "$GITHUB_STEP_SUMMARY"
       - name: Push the tags, one atomic push, never forced
         env:
           SHA: ${{ needs.version.outputs.sha }}
@@ -389,6 +536,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           DIST_TAG: ${{ inputs.dist-tag }}
           RELEASE_FILES_ARTIFACT: ${{ inputs.release-files }}
+          KIND: ${{ inputs.kind }}
+          PYTHON_REQUIREMENTS: ${{ inputs.python-requirements }}
         # Under pipefail so a `jq` that fails ends the step red instead of feeding the loop nothing and cutting no Release.
         shell: bash
         run: |
@@ -403,6 +552,17 @@ jobs:
             if [ -n "$RELEASE_FILES_ARTIFACT" ] && [ "$lone" = true ]; then
               node .release-tool/scripts/release-per-merge.ts assets "$RUNNER_TEMP/release-files" > "$RUNNER_TEMP/assets.txt"
               mapfile -t assets < "$RUNNER_TEMP/assets.txt"
+            fi
+            # Each package's own SBOM files, beside any `release-files` assets: the npm one, and the Python one where this package is owed it.
+            if [ "$KIND" = npm ]; then
+              # One tab-separated line per package: name, version, dir, tag, then its files. `GITHUB_OUTPUT` is unset so the plan is read and not written as an output.
+              env -u GITHUB_OUTPUT node .release-tool/scripts/release-per-merge.ts sbom-plan "$RUNNER_TEMP/carry/release.json" > "$RUNNER_TEMP/sbom-plan.tsv"
+              mapfile -t sboms < <(awk -F'\t' -v tag="$tag" '$4 == tag { for (i = 5; i <= NF; i++) print $i }' "$RUNNER_TEMP/sbom-plan.tsv")
+              if [ "${#sboms[@]}" -eq 0 ]; then
+                echo "::error::$tag has no SBOM file in the plan"
+                exit 1
+              fi
+              assets+=("${sboms[@]/#/$RUNNER_TEMP/release-sboms/}")
             fi
             gh release create "$tag" --verify-tag --title "$tag" --notes-file "$RUNNER_TEMP/notes.md" "$latest" "${assets[@]}"
             echo "cut $tag at $(git rev-parse HEAD), on top of $GITHUB_SHA" | tee -a "$GITHUB_STEP_SUMMARY"
