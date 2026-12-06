@@ -25,7 +25,8 @@
 # branch's copy, measured on a11ign/a11ign#4191), which no policy can bind to `main`, and a branch editing a minting job could mint a write token. So every
 # pull-request event reaches `relay`, which mints nothing and dispatches `main`'s copy with the number; `arm-approved` mints as that dispatched run,
 # re-reads the pull request and arms it only when it is approved, open, same-repository, against `main` and unheld. `arm` (the sweep) mints too, so it runs
-# only on a `push` to `main` and on a dispatch that names no pull request: both run `main`'s copy. The policy pins `job_workflow_ref` to `@refs/heads/main`,
+# only on a `push` to `main` and on a dispatch that names no pull request. Both run `main`'s copy, except a dispatch from another branch, which the policy refuses
+# to mint for (the job is `continue-on-error`, so that is an annotation). The policy pins `job_workflow_ref` to `@refs/heads/main`,
 # the subject to `ref:refs/heads/main` and the event to `push` or `workflow_dispatch`.
 #
 # WHY NOT `pull_request_target` ANY MORE. It ran `main`'s copy on a pull-request event, so `arm` could mint there and arm a pull request the moment it
@@ -33,8 +34,9 @@
 # `pull_request_target` on public repositories by default", https://gh.io/securely-using-pull_request_target): every run since ended `startup_failure`
 # with no job, so nothing armed a pull request on `opened` or `ready_for_review`; only the sweep and an approving review armed one. The chairman chose to
 # leave GitHub's default on (2026-12-05). Arming before approval bought nothing: GitHub withholds the merge until the approving review is present, and that
-# review is itself a relay event. The sweep stays, for a pull request that was open before this file merged and for a Dependabot pull request, whose own
-# pull-request event runs with a read-only token that cannot dispatch.
+# review is itself a relay event. The sweep stays, for a pull request that was open before this file merged: it arms what is open on the next `push` to `main`
+# or manual kick. A pull request opened by Dependabot is armed by its approval (`dependabot-auto.yml`'s `approve` for a patch or minor update, a person's review
+# for any other), since its own pull-request event runs with a read-only token that cannot dispatch.
 #
 # `unlabeled` IS AN ARMING EVENT. A pull request approved while it held a `hold:` label was refused by `arm-approved` at its approval, and no other event came
 # when the hold was lifted (agent-org#2158 and #2105 sat approved and CLEAN, unarmed, on 2026-12-05). Lifting a `hold:` label relays.
