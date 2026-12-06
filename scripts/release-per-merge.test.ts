@@ -837,6 +837,17 @@ test("sbomCheck refuses a file that omits a direct dependency, names it, and doe
   });
 });
 
+test("sbomCheck does not ask for an aliased dependency by its alias, which the SBOM lists by the package it installs", () => {
+  inSbomScratch((root, sboms) => {
+    writeGoodSboms(root, sboms);
+    write(root, "packages/judge/package.json", JSON.stringify({ name: "@a11ign/judge", dependencies: { yaml: "2.9.1", renamed: "npm:left-pad@1.3.0" } }));
+    write(sboms, "a11ign-judge-0.4.0.cdx.json", JSON.stringify(bom("@a11ign/judge", "yaml", "left-pad")));
+    assert.deepEqual(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems, []);
+    write(sboms, "a11ign-judge-0.4.0.cdx.json", JSON.stringify(bom("@a11ign/judge", "yaml")));
+    assert.equal(sbomCheck({ cwd: root, dir: sboms, entries: planFor(root) }).problems.length, 0, "the alias is skipped, not replaced by the package it installs");
+  });
+});
+
 test("sbomCheck reads a python name as pip does, so `NumPy` is `numpy`, and an npm name exactly", () => {
   inSbomScratch((root, sboms) => {
     writeGoodSboms(root, sboms);
@@ -924,6 +935,7 @@ test("the publish job builds and checks every SBOM before it publishes, and uplo
   assert.ok(run(steps[check]).indexOf("deploy --legacy") < run(steps[check]).indexOf("sbom-check"), "within that step the refusal reads files already written");
   assert.equal(steps[upload].with?.["if-no-files-found"], "error");
   assert.equal(steps[upload].with?.["retention-days"], 7);
+  assert.equal(steps[upload].with?.overwrite, true, "a re-run of a failed publish uploads the same artifact name into the same run");
   assert.match(run(steps[check]), /sbom-check "\$sboms" "\$RUNNER_TEMP\/carry\/release\.json" "Nothing published\."/);
   assert.match(run(steps[scan]), /--select-catalogers \+javascript-package-cataloger/, "a directory scan reads lockfiles, and the deployed tree has none: without this its SBOM is empty");
   assert.match(run(steps[scan]), /"file:\$requirements"/, "the python pins are scanned too");
@@ -971,15 +983,15 @@ test("the tag job checks the SBOMs again before its first tag, and attaches each
   assert.ok(download >= 0 && check >= 0 && push >= 0 && release, "positive control: the steps were found");
   assert.ok(download < check && check < push, "the files are downloaded, checked, and only then is a tag pushed");
   assert.match(steps[check].run ?? "", /"No tag is pushed\."/);
-  for (const step of [steps[download], steps[check]]) assert.equal(step.if ?? "inputs.kind == 'npm'", "inputs.kind == 'npm'", "kind tag releases nothing to a registry and makes no SBOM");
+  for (const step of [steps[download], steps[check]]) assert.equal(step.if, "inputs.kind == 'npm'", "kind tag releases nothing to a registry and makes no SBOM");
   assert.match(release.run ?? "", /sbom-plan/);
   assert.ok((release.run ?? "").indexOf("assets+=(") < (release.run ?? "").indexOf("gh release create"), "the files are on the command line of the call that creates the Release, so no Release exists without them");
 });
 
 test("the python-requirements input is a string that defaults to empty, so a caller that names none is unchanged", () => {
-  const { on } = real();
-  const inputs = (on?.workflow_call as { inputs: Record<string, { type?: string; default?: string; required?: boolean }> }).inputs;
-  assert.deepEqual({ ...inputs["python-requirements"] }, { description: inputs["python-requirements"] && (inputs["python-requirements"] as { description?: string }).description, required: false, type: "string", default: "" });
+  const inputs = (real().on?.workflow_call as { inputs: Record<string, { type?: string; default?: string; required?: boolean }> }).inputs;
+  const { type, default: fallback, required } = inputs["python-requirements"];
+  assert.deepEqual({ type, default: fallback, required }, { type: "string", default: "", required: false });
 });
 
 test("the version job plans the SBOM files for npm releases only, and exports them for the attest matrix", () => {

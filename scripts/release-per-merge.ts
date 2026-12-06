@@ -496,7 +496,8 @@ export function sbomCheck({ cwd, dir, entries }: { cwd: string; dir: string; ent
   };
   for (const entry of entries) {
     const manifest = JSON.parse(readFileSync(join(cwd, entry.dir, "package.json"), "utf8")) as { dependencies?: Record<string, string> };
-    examine({ path: join(dir, entry.file), label: `${entry.name}@${entry.version} ${entry.file}`, wanted: Object.keys(manifest.dependencies ?? {}), normalise: (name) => name });
+    // An alias (`"foo": "npm:bar@1"`) is listed by the name it installs, `bar`, so it cannot be asked for by `foo`.
+    examine({ path: join(dir, entry.file), label: `${entry.name}@${entry.version} ${entry.file}`, wanted: Object.entries(manifest.dependencies ?? {}).filter(([, range]) => !range.startsWith("npm:")).map(([name]) => name), normalise: (name) => name });
     if (!entry.pythonFile) continue;
     examine({ path: join(dir, entry.pythonFile), label: `${entry.name}@${entry.version} ${entry.pythonFile}`, wanted: requirementNames(readFileSync(join(cwd, entry.requirements), "utf8")), normalise: pythonName });
   }

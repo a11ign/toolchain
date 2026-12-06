@@ -6,4 +6,4 @@
 
 A new input, `python-requirements`, names a requirements file inside a released package's directory; its pins get a second file, `<name>-<version>.python.cdx.json`, beside that package's, checked and attested the same way. Empty by default.
 
-Each caller's `release` job needs `attestations: write` beside `id-token: write`: a called workflow can keep or reduce a permission and never gain one, so a caller that moves to this release without it fails the `attest` job. `scripts/release-per-merge.ts` gains `sbom-plan` and `sbom-check`. `kind: tag` makes no SBOM.
+EVERY caller's `release` job, `kind: tag` included, needs `attestations: write` beside its other permissions before it moves its pin to this release: a called workflow can keep or reduce a permission and never gain one, and GitHub checks the `attest` job's against the caller's before reading its `if:`, so a caller without it fails at startup. An npm caller also needs it to attest at all. `scripts/release-per-merge.ts` gains `sbom-plan` and `sbom-check`. `kind: tag` makes no SBOM.

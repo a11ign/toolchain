@@ -9,7 +9,7 @@
 #   jobs:
 #     release:
 #       needs: [<the caller's own guards>]        # WHAT a repository checks before it publishes is the caller's, never this file's
-#       permissions: { contents: write, checks: read, id-token: write }    # a called workflow can only keep or reduce these
+#       permissions: { contents: write, checks: read, id-token: write, attestations: write }    # a called workflow can only keep or reduce these; EVERY kind needs attestations: write, see the SBOM note below
 #       concurrency: { group: release, cancel-in-progress: false }
 #       uses: a11ign/toolchain/.github/workflows/release-per-merge.yml@<full sha>
 #       with: { kind: npm, gate-check: gate }
@@ -51,7 +51,8 @@
 # and attaches the files to each package's Release. `attest` then binds each file to the TARBALL THE REGISTRY SERVES, so `gh attestation verify <tgz> --owner <org>
 # --predicate-type https://cyclonedx.org/bom` passes on what a consumer installs. The publish cannot be taken back, so a failure of `attest` turns the run red
 # and the refusal is the check before it. A caller needs `attestations: write` on its job (a called workflow can keep or reduce a permission and never gain one),
-# and `python-requirements` for a package that also ships Python pins. `kind: tag` publishes nothing and makes no SBOM.
+# and `python-requirements` for a package that also ships Python pins. `kind: tag` publishes nothing and makes no SBOM, but its caller needs `attestations: write` all the same:
+# GitHub checks a called job's permissions against the caller's before any `if:` is read, so a caller without it fails at startup, for either kind.
 #
 # THE OIDC TOKEN NAMES THE CALLING WORKFLOW'S FILE, according to npm's trusted-publisher documentation ("validation checks the calling
 # workflow's name instead of the workflow that actually contains the publish command"). NOT VERIFIED BY A PUBLISH: the `toolchain` migration row
@@ -373,11 +374,12 @@ jobs:
             file=$(jq -r .file <<< "$entry"); python=$(jq -r .pythonFile <<< "$entry"); requirements=$(jq -r .requirements <<< "$entry")
             # `--legacy`: pnpm 10 deploys only from a workspace with `inject-workspace-packages=true` unless told so, and a repository with one package has no workspace at all.
             # Dependencies only, no dev ones: the tree a consumer installs, with a sibling released in this same run injected from the workspace and not looked for on the registry.
-            pnpm --filter "$name" deploy --legacy --prod "$RUNNER_TEMP/sbom-deploy/$safe"
+            # Each command reads no stdin (`< /dev/null`), so none can swallow the packages this loop has still to read.
+            pnpm --filter "$name" deploy --legacy --prod "$RUNNER_TEMP/sbom-deploy/$safe" < /dev/null
             # `directory` sources catalogue the lockfiles they find and not what is installed: the deployed tree has none, so it is the installed packages that are asked for.
-            "$SYFT" scan "dir:$RUNNER_TEMP/sbom-deploy/$safe" --select-catalogers +javascript-package-cataloger --source-name "$name" --source-version "$version" -o "cyclonedx-json=$sboms/$file"
+            "$SYFT" scan "dir:$RUNNER_TEMP/sbom-deploy/$safe" --select-catalogers +javascript-package-cataloger --source-name "$name" --source-version "$version" -o "cyclonedx-json=$sboms/$file" < /dev/null
             if [ -n "$python" ]; then
-              "$SYFT" scan "file:$requirements" --source-name "$name" --source-version "$version" -o "cyclonedx-json=$sboms/$python"
+              "$SYFT" scan "file:$requirements" --source-name "$name" --source-version "$version" -o "cyclonedx-json=$sboms/$python" < /dev/null
             fi
           done
           node .release-tool/scripts/release-per-merge.ts sbom-check "$sboms" "$RUNNER_TEMP/carry/release.json" "Nothing published." | tee -a "$GITHUB_STEP_SUMMARY"
@@ -387,6 +389,8 @@ jobs:
           path: ${{ runner.temp }}/release-sboms
           retention-days: 7
           if-no-files-found: error
+          # A failed `publish` is run again (the registry skips what it has), and the second run uploads the same name into the same workflow run.
+          overwrite: true
       # `changeset publish` skips a version the registry already has, which is what lets a failed release run again. Its own local tags are
       # never pushed from here: this job holds no write permission. Without `--tag` changesets passes `--tag latest` itself (it reads no
       # `publishConfig.tag`), so the caller's `dist-tag` is the only way to publish to another one.
