@@ -590,6 +590,19 @@ test("the guard policy is refused unless it is main's copy of this workflow with
   }
 });
 
+test("a policy of a repository in hey-proxie (atomaut, transferred from a11ign/agent-org) binds what it must; an unknown owner, a wrong id or a mixed pair is refused", () => {
+  const moved = (files: AutoFiles): AutoFiles => Object.fromEntries(Object.entries(files).map(([file, text]) => [file,
+    file === APPROVE_POLICY_FILE || file === GUARD_POLICY_FILE ? text?.replaceAll("a11ign@320310787/lab@777", "hey-proxie@365637711/atomaut@777").replaceAll("a11ign/lab/", "hey-proxie/atomaut/") : text]));
+  const heyProxie = moved(GOOD);
+  assert.deepEqual(messages(heyProxie), []);
+  const approveOnly = (files: AutoFiles) => messages(files).filter((line) => line.startsWith(APPROVE_POLICY_FILE));
+  assert.ok(approveOnly({ ...heyProxie, [APPROVE_POLICY_FILE]: heyProxie[APPROVE_POLICY_FILE]?.replace("@365637711", "@320310787") }).some((line) => /subject owner id is "320310787", expected "365637711"/.test(line)));
+  assert.ok(approveOnly({ ...heyProxie, [APPROVE_POLICY_FILE]: heyProxie[APPROVE_POLICY_FILE]?.replace("repo:hey-proxie@", "repo:someone@") }).some((line) => /subject owner is "someone", expected one of a11ign, hey-proxie/.test(line)));
+  assert.ok(approveOnly({ ...heyProxie, [APPROVE_POLICY_FILE]: heyProxie[APPROVE_POLICY_FILE]?.replace("hey-proxie/atomaut/", "a11ign/atomaut/") }).some((line) => /job_workflow_ref is .*expected "hey-proxie\/atomaut\//.test(line)));
+  const mixed = { ...GOOD, [GUARD_POLICY_FILE]: heyProxie[GUARD_POLICY_FILE] };
+  assert.match(messages(mixed).join("\n"), /dependabot-guard\.sts\.yaml: names the repository hey-proxie\/atomaut, but .*dependabot-approve\.sts\.yaml names a11ign\/lab/);
+});
+
 test("a missing policy is named and says how to write it; two policies for two repositories are refused", () => {
   const without = withoutFile(APPROVE_POLICY_FILE);
   assert.match(messages(without).join("\n"), /dependabot-approve\.sts\.yaml: does not exist\. Write it with the repository's id/);

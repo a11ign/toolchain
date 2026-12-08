@@ -42,8 +42,13 @@ export const GUARD_POLICY_FILE = ".github/chainguard/dependabot-guard.sts.yaml";
 export const AUTO_ARM_FILE = ".github/workflows/auto-arm.yml";
 /** dependabot[bot]'s account id, read from the `user.id` of a Dependabot pull request (a11ign/a11ign#5709). Octo STS pins the approval to it. */
 export const DEPENDABOT_ACTOR_ID = "49699333";
+/**
+ * The organisations whose repositories take these policies, each with its immutable id as it appears in an OIDC `sub`. A `sub` written with a login
+ * that is not here, or with another id beside a login that is, is refused. hey-proxie holds atomaut, the tool transferred from a11ign/agent-org.
+ */
+export const OWNER_IDS: Readonly<Record<string, string>> = { a11ign: "320310787", "hey-proxie": "365637711" };
 /** The a11ign organisation's immutable id, as it appears in an OIDC `sub`. */
-export const OWNER_ID = "320310787";
+export const OWNER_ID = OWNER_IDS.a11ign;
 
 // Pinned by SHA, as every a11ign workflow pins an action it cannot review.
 const OCTO_STS = "octo-sts/action@f603d3be9d8dd9871a265776e625a27b00effe05 # v1.1.1";
@@ -288,9 +293,9 @@ const sameEntries = (found: Record<string, string>, wanted: Record<string, strin
 const fieldProblem = (file: string, field: string, found: string | undefined, wanted: string): AutoProblem[] =>
   found === wanted ? [] : [{ file, message: `${field} is ${found === undefined ? "missing" : JSON.stringify(found)}, expected ${JSON.stringify(wanted)}` }];
 
-const OWNED_SUBJECT = /^repo:a11ign@(\d+)\/([\w.-]+)@(\d+)(:.*)$/;
+const OWNED_SUBJECT = /^repo:([\w-]+)@(\d+)\/([\w.-]+)@(\d+)(:.*)$/;
 
-/** The subject: which key holds it, the owner id and the tail. The repository it names is the one the claims are checked against. */
+/** The subject: which key holds it, the owner and its id, and the tail. The repository it names, as `owner/name`, is the one the claims are checked against. */
 function subjectProblems(kind: PolicyKind, policy: Policy): { repo: string; problems: AutoProblem[] } {
   const { file, subjectKey } = kind;
   const other = subjectKey === "subject" ? "subject_pattern" : "subject";
@@ -300,10 +305,14 @@ function subjectProblems(kind: PolicyKind, policy: Policy): { repo: string; prob
   const unknown = Object.keys(policy.top).filter((key) => ![subjectKey, "issuer", other].includes(key)).map((key) => ({ file, message: `has the key ${key}, which this policy does not take` }));
   if (named === null) {
     const shown = subject === undefined ? "missing" : JSON.stringify(subject);
-    return { repo: "<repo>", problems: [...misplaced, ...unknown, { file, message: `${subjectKey} is ${shown}, expected repo:a11ign@${OWNER_ID}/<repo>@<repository id>${kind.subjectTail}` }] };
+    return { repo: "a11ign/<repo>", problems: [...misplaced, ...unknown, { file, message: `${subjectKey} is ${shown}, expected repo:a11ign@${OWNER_ID}/<repo>@<repository id>${kind.subjectTail}` }] };
   }
-  const owner = fieldProblem(file, "subject owner id", named[1], OWNER_ID);
-  return { repo: named[2], problems: [...misplaced, ...unknown, ...owner, ...fieldProblem(file, `${subjectKey} tail`, named[4], kind.subjectTail)] };
+  const [, login, id, name, , tail] = named;
+  const wantedId = OWNER_IDS[login];
+  const owner = wantedId === undefined
+    ? [{ file, message: `subject owner is ${JSON.stringify(login)}, expected one of ${Object.keys(OWNER_IDS).join(", ")}` }]
+    : fieldProblem(file, "subject owner id", id, wantedId);
+  return { repo: `${login}/${name}`, problems: [...misplaced, ...unknown, ...owner, ...fieldProblem(file, `${subjectKey} tail`, tail, kind.subjectTail)] };
 }
 
 /** The claims: main's copy of this workflow, the event, and for the approving policy dependabot[bot]'s id and login; no claim this policy does not take. */
@@ -314,7 +323,7 @@ function claimProblems(kind: PolicyKind, claims: Record<string, string>, repo: s
     : [];
   const unknown = Object.keys(claims).filter((key) => !kind.claims.includes(key)).map((key) => ({ file, message: `claim_pattern has the claim ${key}, which this policy does not take` }));
   return [
-    ...fieldProblem(file, "claim_pattern.job_workflow_ref", claims.job_workflow_ref, `a11ign/${escapeDots(repo)}/\\.github/workflows/dependabot-auto\\.yml@refs/heads/main`),
+    ...fieldProblem(file, "claim_pattern.job_workflow_ref", claims.job_workflow_ref, `${escapeDots(repo)}/\\.github/workflows/dependabot-auto\\.yml@refs/heads/main`),
     ...fieldProblem(file, "claim_pattern.event_name", claims.event_name, kind.eventName),
     ...actor,
     ...unknown,
@@ -344,8 +353,9 @@ function policyProblems(kind: PolicyKind, text: string | undefined): AutoProblem
 
 /** The repository the two policies name must be one: a subject for one repository beside a workflow ref for another would never mint. */
 function sameRepositoryProblems(files: AutoFiles): AutoProblem[] {
-  const names = [APPROVE_POLICY_FILE, GUARD_POLICY_FILE].map((file) => /repo:a11ign@\d+\/([\w.-]+)@/.exec(files[file] ?? "")?.[1]);
-  const [approve, guard] = names;
+  const named = [APPROVE_POLICY_FILE, GUARD_POLICY_FILE].map((file) => /repo:([\w-]+)@\d+\/([\w.-]+)@/.exec(files[file] ?? ""));
+  const sameOwner = named[0]?.[1] === named[1]?.[1];
+  const [approve, guard] = named.map((match) => match === null ? undefined : sameOwner ? match[2] : `${match[1]}/${match[2]}`);
   return approve !== undefined && guard !== undefined && approve !== guard
     ? [{ file: GUARD_POLICY_FILE, message: `names the repository ${guard}, but ${APPROVE_POLICY_FILE} names ${approve}` }]
     : [];
